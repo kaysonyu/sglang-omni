@@ -53,3 +53,4 @@ class MossTTSLocalState(DeclarativeStateBase):
         default_factory=dict, codec="dict"
     )
     audio_codes: torch.Tensor | None = wire(None, codec="tensor_cpu")
+    audio_prefix_frames: int = wire(0, codec="int_or")

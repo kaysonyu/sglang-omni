@@ -271,9 +271,9 @@ class SpeechWebSocketSession:
         self.speech_service.validate_raw_speech_fields(raw_config)
         validate_raw_session_fields(raw_config)
         self.speech_service.validate_supported_fields(
-            raw_config, SpeechStreamSessionConfig
+            raw_config, self.speech_service.stream_session_schema
         )
-        config = SpeechStreamSessionConfig.model_validate(raw_config)
+        config = self.speech_service.stream_session_schema.model_validate(raw_config)
         if config.split_granularity not in SUPPORTED_SPLIT_GRANULARITIES:
             supported = ", ".join(sorted(SUPPORTED_SPLIT_GRANULARITIES))
             raise bad_request(
@@ -293,7 +293,7 @@ class SpeechWebSocketSession:
             self.speech_service.prepare_generation_request,
             self.speech_request_from_config(config, "probe"),
         )
-        config_fields = set(SpeechStreamSessionConfig.model_fields)
+        config_fields = set(self.speech_service.stream_session_schema.model_fields)
         prepared_updates = {
             key: value
             for key, value in prepared.request.model_dump().items()
@@ -395,6 +395,7 @@ class SpeechWebSocketSession:
                     sentence_index=sentence_index,
                     sentence=sentence,
                     sample_rate=audio_stream.sample_rate,
+                    channels=audio_stream.channels,
                 )
                 started = True
             else:
@@ -456,6 +457,7 @@ class SpeechWebSocketSession:
             sentence_index=sentence_index,
             sentence=sentence,
             sample_rate=result.sample_rate or DEFAULT_SAMPLE_RATE,
+            channels=result.channels,
         )
         await self.send_audio_frame(result.audio_bytes)
         return len(result.audio_bytes)
@@ -467,7 +469,7 @@ class SpeechWebSocketSession:
         *,
         stream: bool | None = None,
     ) -> CreateSpeechRequest:
-        request = CreateSpeechRequest.model_validate(
+        request = self.speech_service.request_schema.model_validate(
             self.speech_payload_from_config(config, sentence, stream=stream)
         )
         self.speech_service.validate_input_text(request.input)
@@ -671,6 +673,7 @@ class SpeechWebSocketSession:
         sentence_index: int,
         sentence: str,
         sample_rate: int,
+        channels: int,
     ) -> None:
         assert self.config is not None
         await self.send_json(
@@ -681,6 +684,7 @@ class SpeechWebSocketSession:
                 "sentence_text": sentence,
                 "format": self.config.response_format,
                 "sample_rate": sample_rate,
+                "channels": channels,
             }
         )
 

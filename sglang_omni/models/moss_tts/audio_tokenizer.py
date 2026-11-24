@@ -1683,8 +1683,15 @@ class MossAudioTokenizerEncoder(nn.Module):
 class MossAudioEncoder:
     """Prepare reference audio and encode it with a shared MOSS encoder."""
 
-    def __init__(self, model: MossAudioTokenizerEncoder, *, device: str) -> None:
+    def __init__(
+        self,
+        model: MossAudioTokenizerEncoder,
+        *,
+        device: str,
+        should_normalize_loudness: bool = True,
+    ) -> None:
         self.model = model
+        self.should_normalize_loudness = should_normalize_loudness
         self.device = str(device)
         config = model.config
         self.sample_rate = resolve_moss_audio_sample_rate(model, config)
@@ -1818,7 +1825,10 @@ class MossAudioEncoder:
             )
         else:
             pass
-        waveform = self.loudness_normalize(waveform)
+        if self.should_normalize_loudness:
+            waveform = self.loudness_normalize(waveform)
+        else:
+            pass
         if self.number_channels == 1:
             waveform = waveform.squeeze(0)
         else:

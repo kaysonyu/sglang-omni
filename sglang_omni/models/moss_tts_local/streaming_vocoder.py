@@ -47,6 +47,7 @@ class LocalStreamState:
     n_vq: int | None = None
     initial_chunk_frames: int = 0
     threshold: int = 0
+    remaining_prefix_frames: int = 0
 
 
 class MossTTSLocalStreamingVocoderScheduler(
@@ -195,6 +196,9 @@ class MossTTSLocalStreamingVocoderScheduler(
                 else None
             )
             self.latch_thresholds(request_id, state, params)
+            state.remaining_prefix_frames = int(
+                source.data.get("audio_prefix_frames", 0)
+            )
             return
         else:
             pass
@@ -214,6 +218,7 @@ class MossTTSLocalStreamingVocoderScheduler(
             pass
         if state.threshold == 0:
             self.latch_thresholds(request_id, state, metadata)
+            state.remaining_prefix_frames = int(metadata.get("audio_prefix_frames", 0))
         else:
             pass
 
@@ -264,6 +269,7 @@ class MossTTSLocalStreamingVocoderScheduler(
         hooks instead."""
         del request_id, is_final
         audio_parts: list[torch.Tensor] = []
+        decoded_frames = len(state.pending)
         if state.slot is None and state.pending:
             # note (Zhang Yiyang): slot-starved — every frame is still
             # buffered; decode batched in one full-sequence call
@@ -286,7 +292,8 @@ class MossTTSLocalStreamingVocoderScheduler(
             return None
         else:
             pass
-        return torch.cat(audio_parts, dim=-1)
+        waveform = torch.cat(audio_parts, dim=-1)
+        return self.trim_stream_prefix(state, waveform, decoded_frames)
 
     def stream_payload(
         self, request_id: str, waveform: torch.Tensor
@@ -443,9 +450,21 @@ class MossTTSLocalStreamingVocoderScheduler(
         out: dict[str, torch.Tensor] = {}
         for request_id, state in participants:
             del state.pending[: plan.step_t]
-            state.threshold = self.stream_chunk_frames
-            out[request_id] = decoded[state.slot]
+            waveform = self.trim_stream_prefix(state, decoded[state.slot], plan.step_t)
+            if waveform is None:
+                continue
+            else:
+                state.threshold = self.stream_chunk_frames
+                out[request_id] = waveform
         return out
+
+    def trim_stream_prefix(
+        self, state: LocalStreamState, waveform: torch.Tensor, decoded_frames: int
+    ) -> torch.Tensor | None:
+        prefix_frames = min(state.remaining_prefix_frames, decoded_frames)
+        state.remaining_prefix_frames -= prefix_frames
+        waveform = trim_audio_prefix(waveform, prefix_frames, decoded_frames)
+        return waveform if waveform.shape[-1] else None
 
     def can_join_coalesced_step(
         self, request_id: str, state: LocalStreamState, floor: int
@@ -573,7 +592,8 @@ class MossTTSLocalStreamingVocoderScheduler(
             return None
         else:
             pass
-        return self.decode_codes_rows([rows])[0]
+        waveform = self.decode_codes_rows([rows])[0]
+        return trim_audio_prefix(waveform, state.audio_prefix_frames, len(rows))
 
     def prepare_codes(
         self, payload: StagePayload
@@ -598,6 +618,7 @@ class MossTTSLocalStreamingVocoderScheduler(
         wav: torch.Tensor,
     ) -> StagePayload:
         # The v2 codec is natively stereo: keep [channels, samples] end to end.
+        wav = trim_audio_prefix(wav, state.audio_prefix_frames, len(state.audio_codes))
         audio_payload = audio_waveform_payload(
             wav, source_hint=_SOURCE_HINT, keep_channels=True
         )
@@ -651,3 +672,14 @@ class MossTTSLocalStreamingVocoderScheduler(
 
 
 __all__ = ["MossTTSLocalStreamingVocoderScheduler"]
+
+
+def trim_audio_prefix(
+    waveform: torch.Tensor, prefix_frames: int, decoded_frames: int
+) -> torch.Tensor:
+    if prefix_frames:
+        # note (Zhang Yiyang): Keep prefix context in the codec while returning only continuation samples.
+        prefix_samples = waveform.shape[-1] * prefix_frames // decoded_frames
+        return waveform[..., prefix_samples:]
+    else:
+        return waveform

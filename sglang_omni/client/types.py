@@ -413,6 +413,8 @@ class SpeechResult:
     finish_reason: str = UNKNOWN_FINISH_REASON
     text: str | None = None
 
+    channels: int = 1
+
 
 class ClientError(Exception):
     """Error raised by the Client layer."""

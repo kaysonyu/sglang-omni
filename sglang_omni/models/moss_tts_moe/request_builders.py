@@ -1,0 +1,360 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Typed prompt and scheduler request adapters for MOSS-TTS MoE."""
+
+from __future__ import annotations
+
+import math
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+
+import torch
+from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.sampling.sampling_params import SamplingParams
+from transformers import ProcessorMixin
+
+from sglang_omni.models.moss_tts.audio_tokenizer import (  # noqa: leading-underscore
+    _STREAMING_ROPE_CACHE_DURATION_SECONDS,
+)
+from sglang_omni.models.moss_tts.reference_encoder import MossReferenceEncoder
+from sglang_omni.models.moss_tts.request_builders import (
+    derive_moss_tts_sampling_seed,
+    new_moss_tts_sampling_seed,
+    resolve_moss_reference,
+)
+from sglang_omni.models.moss_tts_local.payload_types import MossTTSLocalState
+from sglang_omni.models.moss_tts_local.request_builders import (
+    MOSS_STREAM_TRANSPORT_BATCH_FRAMES,
+    build_generation_kwargs,
+    build_moss_tts_local_stream_metadata,
+)
+from sglang_omni.models.moss_tts_moe.prompt import build_moss_tts_moe_prompt
+from sglang_omni.models.moss_tts_moe.sglang_model import MossTTSMoESGLangModel
+from sglang_omni.proto import StagePayload
+from sglang_omni.scheduling.message import OutgoingMessage
+from sglang_omni.scheduling.types import ARRequestData, RequestOutput
+
+MOSS_TTS_MOE_MAX_STREAMING_FRAMES = int(_STREAMING_ROPE_CACHE_DURATION_SECONDS * 12.5)
+
+
+@dataclass
+class MoERequestData(ARRequestData):
+    enforce_request_limits: bool = True
+    req: Req | None = None
+    synced: bool = False
+    generation_steps: int = 0
+    stage_payload: StagePayload | None = None
+    state: MossTTSLocalState = field(default_factory=MossTTSLocalState)
+    prompt: dict[str, torch.Tensor] = field(default_factory=dict)
+    output_codes: list[torch.Tensor] = field(default_factory=list)
+    audio_prefix_codes: torch.Tensor | None = None
+    sampling_seed: int = field(default_factory=new_moss_tts_sampling_seed)
+    engine_start_s: float = 0.0
+    stream_metadata: dict[str, int | float | str | bool] | None = None
+    stream_pending_codes: list[torch.Tensor] = field(default_factory=list)
+    stream_first_batch_sent: bool = False
+
+
+class MoEStreamOutputBuilder:
+    def __call__(
+        self, request_id: str, data: MoERequestData, output: RequestOutput
+    ) -> list[OutgoingMessage]:
+        if (
+            data.stream_metadata is None
+            or output.data in data.req.sampling_params.stop_token_ids
+        ):
+            return []
+        else:
+            pass
+        data.stream_pending_codes.append(data.output_codes[-1])
+        batch_frames = (
+            MOSS_STREAM_TRANSPORT_BATCH_FRAMES if data.stream_first_batch_sent else 1
+        )
+        if len(data.stream_pending_codes) < batch_frames:
+            return []
+        else:
+            pass
+        return self.flush(request_id, data)
+
+    def flush(self, request_id: str, data: MoERequestData) -> list[OutgoingMessage]:
+        if not data.stream_pending_codes:
+            return []
+        else:
+            pass
+        codes = torch.stack(data.stream_pending_codes)
+        if not data.stream_first_batch_sent and data.audio_prefix_codes is not None:
+            codes = torch.cat((data.audio_prefix_codes, codes))
+        else:
+            pass
+        rows = torch.cat(
+            (data.prompt["input_ids"].new_zeros((len(codes), 1)), codes), dim=1
+        )
+        data.stream_pending_codes.clear()
+        data.stream_first_batch_sent = True
+        return [
+            OutgoingMessage(
+                request_id=request_id,
+                type="stream",
+                target="vocoder",
+                data=rows,
+                metadata=data.stream_metadata,
+            )
+        ]
+
+
+def resolve_prism_audio(
+    reference: str | Mapping[str, object], processor: ProcessorMixin
+) -> str | torch.Tensor:
+    if isinstance(reference, str) and reference.strip():
+        return reference
+    elif not isinstance(reference, Mapping):
+        raise ValueError(
+            "Invalid MOSS-TTS MoE input: audio must be a path or reference descriptor"
+        )
+    else:
+        pass
+    codes = reference.get("vq_codes")
+    if codes is not None:
+        try:
+            return processor._validate_input_audio_codes(
+                torch.as_tensor(codes)
+            )  # noqa: leading-underscore - checkpoint processor API
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f"Invalid MOSS-TTS MoE input: {exc}") from exc
+    else:
+        pass
+    audio, _ = resolve_moss_reference([dict(reference)], {})
+    if not isinstance(audio, str) or not audio.strip():
+        raise ValueError(
+            "Invalid MOSS-TTS MoE input: audio reference must contain audio or vq_codes"
+        )
+    else:
+        return audio
+
+
+def preprocess_prism_payload(
+    payload: StagePayload,
+    *,
+    processor: ProcessorMixin,
+    reference_encoder: MossReferenceEncoder | None,
+) -> StagePayload:
+    params = payload.request.params or {}
+    tts_params = (payload.request.metadata or {}).get("tts_params") or {}
+    generation = build_generation_kwargs(params, tts_params=tts_params)
+    for name in ("audio_temperature", "audio_top_p", "audio_repetition_penalty"):
+        if not math.isfinite(generation[name]):
+            raise ValueError(f"Invalid MOSS-TTS MoE input: {name} must be finite")
+        else:
+            pass
+    for name in ("text_temperature", "text_top_p", "text_top_k"):
+        generation.pop(name)
+    for source in (params, tts_params):
+        if any(
+            source.get(name) is not None
+            for name in (
+                "text_temperature",
+                "text_top_p",
+                "text_top_k",
+                "execution_rvq_channels",
+                "returned_rvq_channels",
+                "loop_block_prefix_counts",
+            )
+        ):
+            raise ValueError(
+                "Invalid MOSS-TTS MoE input: only audio sampling and full RVQ execution are supported"
+            )
+        else:
+            pass
+        if any(
+            source.get(name) is not None
+            for name in (
+                "task_type",
+                "language",
+                "instructions",
+                "instruct",
+                "token_count",
+                "duration_tokens",
+                "tokens",
+            )
+        ):
+            raise ValueError(
+                "Invalid MOSS-TTS MoE input: use modality, reference_attributes, global_instruction and global_tokens"
+            )
+        else:
+            pass
+    inputs = payload.request.inputs
+    if isinstance(inputs, dict):
+        script = inputs.get("script", inputs.get("text", inputs.get("input")))
+        references = inputs.get("references", {})
+    else:
+        script, references = inputs, {}
+    options = {
+        name: (
+            inputs.get(name, tts_params.get(name, params.get(name)))
+            if isinstance(inputs, dict)
+            else tts_params.get(name, params.get(name))
+        )
+        for name in (
+            "modality",
+            "reference_attributes",
+            "global_instruction",
+            "global_tokens",
+        )
+    }
+    if isinstance(references, list):
+        references = {
+            f"audio{index}": value for index, value in enumerate(references, 1)
+        }
+        if references and options["reference_attributes"] is None:
+            options["reference_attributes"] = {
+                name: "audio1" for name in ("timbre", "accent", "prosody", "emotion")
+            }
+        else:
+            pass
+    elif not isinstance(references, dict):
+        raise ValueError(
+            "Invalid MOSS-TTS MoE input: references must be named audio slots"
+        )
+    else:
+        pass
+    if not references and tts_params.get("ref_audio") is not None:
+        references = {"audio1": {"audio": tts_params["ref_audio"]}}
+        if options["reference_attributes"] is None:
+            options["reference_attributes"] = {
+                name: "audio1" for name in ("timbre", "accent", "prosody", "emotion")
+            }
+        else:
+            pass
+    else:
+        pass
+    request = {
+        "script": script,
+        "references": {
+            name: resolve_prism_audio(reference, processor)
+            for name, reference in references.items()
+        },
+        **{name: value for name, value in options.items() if value is not None},
+    }
+    try:
+        message = processor.build_user_message(request=request)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise ValueError(f"Invalid MOSS-TTS MoE input: {exc}") from exc
+    message["audio_codes_list"] = [
+        reference_encoder.encode(audio) if isinstance(audio, str) else audio
+        for audio in message["audio_codes_list"]
+    ]
+    prefix_descriptor = tts_params.get("audio_prefix", params.get("audio_prefix"))
+    if prefix_descriptor is not None:
+        audio_prefix_codes = resolve_prism_audio(prefix_descriptor, processor)
+        if isinstance(audio_prefix_codes, str):
+            audio_prefix_codes = reference_encoder.encode(audio_prefix_codes)
+        else:
+            pass
+    else:
+        audio_prefix_codes = None
+    prefix_frames = len(audio_prefix_codes) if audio_prefix_codes is not None else 0
+    if (
+        params.get("stream")
+        and prefix_frames + generation["max_new_tokens"]
+        > MOSS_TTS_MOE_MAX_STREAMING_FRAMES
+    ):
+        raise ValueError(
+            "Invalid MOSS-TTS MoE input: audio prefix and max_new_tokens exceed "
+            f"the streaming budget of {MOSS_TTS_MOE_MAX_STREAMING_FRAMES} audio frames"
+        )
+    else:
+        pass
+    prompt = build_moss_tts_moe_prompt(processor, message, audio_prefix_codes)
+    state = MossTTSLocalState(
+        text=(
+            script
+            if isinstance(script, str)
+            else "".join(segment["text"] for segment in script)
+        ),
+        generation_kwargs=generation,
+        audio_prefix_frames=prefix_frames,
+    )
+    return StagePayload(
+        request_id=payload.request_id,
+        request=payload.request,
+        data={
+            **state.to_dict(),
+            "prism_inputs": prompt,
+            "audio_prefix_codes": audio_prefix_codes,
+        },
+    )
+
+
+def build_prism_request(
+    payload: StagePayload,
+    *,
+    model: MossTTSMoESGLangModel,
+) -> MoERequestData:
+    state = MossTTSLocalState.from_dict(payload.data)
+    prompt = payload.data["prism_inputs"]
+    model_config = model.config
+    max_new_tokens = state.generation_kwargs["max_new_tokens"]
+    sampling = SamplingParams(
+        max_new_tokens=max_new_tokens,
+        temperature=0.0,
+        stop_token_ids=[model_config.audio_end_token_id],
+    )
+    sampling.normalize(None)
+    sampling.verify(model_config.language_config.vocab_size)
+    token_ids = prompt["input_ids"][:, 0].tolist()
+    req = Req(
+        rid=payload.request_id,
+        origin_input_text="",
+        origin_input_ids=token_ids,
+        sampling_params=sampling,
+        eos_token_ids={model_config.audio_end_token_id},
+        vocab_size=model_config.language_config.vocab_size,
+    )
+    seed = state.generation_kwargs.get("seed")
+    stream_metadata = build_moss_tts_local_stream_metadata(
+        payload, n_vq=model_config.n_vq
+    )
+    if stream_metadata is not None and state.audio_prefix_frames:
+        stream_metadata["audio_prefix_frames"] = state.audio_prefix_frames
+    else:
+        pass
+    return MoERequestData(
+        input_ids=torch.tensor(token_ids, dtype=torch.long),
+        max_new_tokens=max_new_tokens,
+        output_ids=req.output_ids,
+        req=req,
+        stage_payload=payload,
+        state=state,
+        prompt=prompt,
+        audio_prefix_codes=payload.data.get("audio_prefix_codes"),
+        sampling_seed=(
+            derive_moss_tts_sampling_seed(seed)
+            if seed is not None
+            else new_moss_tts_sampling_seed()
+        ),
+        engine_start_s=time.perf_counter(),
+        stream_metadata=stream_metadata,
+    )
+
+
+def apply_prism_result(data: MoERequestData) -> StagePayload:
+    if not data.output_codes:
+        raise RuntimeError(
+            "MOSS-TTS MoE generated no audio frames. Please retry the request."
+        )
+    else:
+        pass
+    state = data.state
+    state.audio_codes = torch.stack(data.output_codes).cpu()
+    if data.audio_prefix_codes is not None:
+        state.audio_codes = torch.cat((data.audio_prefix_codes, state.audio_codes))
+    else:
+        pass
+    state.prompt_tokens = len(data.req.origin_input_ids)
+    state.completion_tokens = len(data.output_codes)
+    state.engine_time_s = time.perf_counter() - data.engine_start_s
+    payload = data.stage_payload
+    assert payload is not None
+    return StagePayload(
+        request_id=payload.request_id, request=payload.request, data=state.to_dict()
+    )

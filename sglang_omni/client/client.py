@@ -19,6 +19,7 @@ from sglang_omni.client.audio import (
     audio_output_sample_rate_error,
     audio_to_base64,
     encode_audio,
+    normalize_audio_channels,
     to_numpy,
 )
 from sglang_omni.client.types import (
@@ -499,6 +500,7 @@ class Client:
             axis = -1 if arrays[0].ndim > 1 else 0
             audio_data = np.concatenate(arrays, axis=axis)
 
+        audio_data = normalize_audio_channels(to_numpy(audio_data))
         encode_kwargs: EncodeAudioOptions = {
             "response_format": response_format,
             "output_sample_rate": output_sample_rate,
@@ -528,6 +530,7 @@ class Client:
             audio_bytes=encoded_audio.audio_bytes,
             mime_type=encoded_audio.mime_type,
             format=actual_format,
+            channels=audio_data.shape[0] if audio_data.ndim == 2 else 1,
             sample_rate=encoded_audio.sample_rate,
             usage=last_chunk.usage if last_chunk else None,
             spec_tokens_details=last_chunk.spec_tokens_details if last_chunk else None,

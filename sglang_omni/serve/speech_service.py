@@ -38,6 +38,7 @@ from sglang_omni.serve.protocol import (
     SpeechBatchResponse,
     SpeechBatchResult,
     SpeechReference,
+    SpeechStreamSessionConfig,
 )
 from sglang_omni.serve.speech_errors import (
     SpeechAPIError,
@@ -68,9 +69,7 @@ _REFERENCE_AUDIO_FIELDS = ("audio_path", "ref_audio", "audio")
 FrozenJsonValue: TypeAlias = (
     str | int | float | bool | None | tuple["FrozenJsonValue", ...]
 )
-_ReferenceCacheKey = tuple[
-    str, str | None, str | None, str | None, tuple[FrozenJsonValue, ...]
-]
+ReferenceCacheKey = tuple[FrozenJsonValue, ...]
 
 
 class RequiredTTSParams(TypedDict):
@@ -115,25 +114,33 @@ class SpeechRequestUpdates(TypedDict, total=False):
     task_type: str
     language: str
     ref_audio: str
-    references: list[SpeechReference]
+    references: list[SpeechReference] | dict[str, SpeechReference]
 
 
 @dataclass(frozen=True)
 class PreparedSpeechRequest:
     request: CreateSpeechRequest
-    reference_descriptors: list[SpeechReferenceDescriptor]
+    reference_descriptors: (
+        list[SpeechReferenceDescriptor] | dict[str, SpeechReferenceDescriptor]
+    )
     uploaded_voice: "UploadedVoiceReference | None" = None
 
 
 @dataclass(frozen=True)
 class PreparedSpeechReferences:
     request_updates: SpeechRequestUpdates
-    reference_descriptors: list[SpeechReferenceDescriptor]
+    reference_descriptors: (
+        list[SpeechReferenceDescriptor] | dict[str, SpeechReferenceDescriptor]
+    )
     uploaded_voice: "UploadedVoiceReference | None" = None
 
 
 class SpeechRequestValidator:
     """Validate and lower OpenAI-compatible TTS requests."""
+
+    request_schema: type[CreateSpeechRequest] = CreateSpeechRequest
+    batch_request_schema: type[CreateSpeechBatchRequest] = CreateSpeechBatchRequest
+    stream_session_schema: type[SpeechStreamSessionConfig] = SpeechStreamSessionConfig
 
     def __init__(
         self,
@@ -227,6 +234,47 @@ class SpeechRequestValidator:
         self.tts_batch_max_items = int(tts_batch_max_items)
         self.supported_speech_fields = supported_speech_fields
 
+    def build_tts_params(
+        self,
+        request: CreateSpeechRequest,
+        *,
+        uploaded_voice: "UploadedVoiceReference | None" = None,
+    ) -> TTSParams:
+        return build_tts_params(request, uploaded_voice=uploaded_voice)
+
+    def build_speech_prompt(
+        self,
+        request: CreateSpeechRequest,
+        reference_descriptors: (
+            list[SpeechReferenceDescriptor]
+            | dict[str, SpeechReferenceDescriptor]
+            | None
+        ),
+    ) -> str | dict[str, JsonValue]:
+        if reference_descriptors is None:
+            reference_descriptors = reference_descriptors_from_request(request)
+        else:
+            pass
+        if reference_descriptors:
+            return {"text": request.input, "references": reference_descriptors}
+        else:
+            pass
+        return request.input
+
+    def batch_reference_cache_key(
+        self, request: CreateSpeechRequest
+    ) -> ReferenceCacheKey:
+        return (
+            request.voice,
+            request.task_type,
+            request.ref_audio,
+            request.ref_text,
+            freeze_reference_value(
+                request.model_dump(mode="json", include={"references"})["references"]
+                or []
+            ),
+        )
+
     def parse_request(self, payload: object) -> CreateSpeechRequest:
         """Parse and validate a raw HTTP payload."""
 
@@ -243,9 +291,9 @@ class SpeechRequestValidator:
             key: value for key, value in payload.items() if key != "items"
         }
         self.validate_raw_payload(default_payload)
-        self.validate_supported_fields(default_payload, CreateSpeechBatchRequest)
+        self.validate_supported_fields(default_payload, self.batch_request_schema)
         try:
-            request = CreateSpeechBatchRequest.model_validate(payload)
+            request = self.batch_request_schema.model_validate(payload)
         except ValidationError as exc:
             raise bad_request(validation_error_message(exc)) from exc
         if not request.items:
@@ -291,9 +339,9 @@ class SpeechRequestValidator:
         else:
             pass
         self.validate_raw_payload(payload)
-        self.validate_supported_fields(payload, CreateSpeechRequest)
+        self.validate_supported_fields(payload, self.request_schema)
         try:
-            request = CreateSpeechRequest.model_validate(payload)
+            request = self.request_schema.model_validate(payload)
         except ValidationError as exc:
             raise bad_request(validation_error_message(exc)) from exc
         return request
@@ -320,26 +368,33 @@ class SpeechRequestValidator:
         )
 
     def validate_input_text(
-        self, input_text: str, *, task_type: str | None = None
+        self,
+        input_text: str | None,
+        *,
+        task_type: str | None = None,
+        param: str = "input",
     ) -> None:
         """Validate text; model overrides may use task_type for audio editing."""
         if not isinstance(input_text, str) or not input_text.strip():
-            raise bad_request("input must be a non-empty string", param="input")
+            raise bad_request(f"{param} must be a non-empty string", param=param)
         else:
             pass
         limit = self.max_speech_input_chars
         if limit is not None and len(input_text) > limit:
             raise bad_request(
-                f"input must be at most {limit} characters",
-                param="input",
+                f"{param} must be at most {limit} characters",
+                param=param,
             )
         else:
             pass
 
+    def validate_prompt(self, request: CreateSpeechRequest) -> None:
+        self.validate_input_text(request.input, task_type=request.task_type)
+
     def prepare_generation_updates(
         self, request: CreateSpeechRequest
     ) -> SpeechRequestUpdates:
-        self.validate_input_text(request.input, task_type=request.task_type)
+        self.validate_prompt(request)
         updates: SpeechRequestUpdates = {}
         stream = request.stream or request.stream_format == "sse"
         response_format = normalize_response_format(request.response_format)
@@ -514,7 +569,10 @@ class SpeechRequestValidator:
         request: CreateSpeechRequest,
         prepared_references: PreparedSpeechReferences,
     ) -> None:
-        references = prepared_references.reference_descriptors
+        descriptors = prepared_references.reference_descriptors
+        references = (
+            list(descriptors.values()) if isinstance(descriptors, dict) else descriptors
+        )
         required_count = self.required_speech_reference_count
         if required_count is not None and len(references) != required_count:
             count = "one" if required_count == 1 else str(required_count)
@@ -633,7 +691,7 @@ class SpeechRequestValidator:
 
         return GenerateRequest(
             model=request.model or self.default_model,
-            prompt=build_speech_prompt(request, reference_descriptors),
+            prompt=self.build_speech_prompt(request, reference_descriptors),
             sampling=build_sampling_params(request),
             stage_params=request.stage_params,
             extra_params=(
@@ -645,7 +703,7 @@ class SpeechRequestValidator:
             output_modalities=["audio"],
             metadata={
                 "task": "tts",
-                "tts_params": build_tts_params(
+                "tts_params": self.build_tts_params(
                     request,
                     uploaded_voice=uploaded_voice,
                 ),
@@ -666,7 +724,7 @@ class SpeechRequestValidator:
         task_indexes: list[int] = []
         task_request_ids: list[str] = []
         reference_tasks: dict[
-            _ReferenceCacheKey, asyncio.Task[PreparedSpeechReferences]
+            ReferenceCacheKey, asyncio.Task[PreparedSpeechReferences]
         ] = {}
         reference_task_lock = asyncio.Lock()
 
@@ -735,7 +793,7 @@ class SpeechRequestValidator:
         request_id: str,
         index: int,
         reference_tasks: dict[
-            _ReferenceCacheKey, asyncio.Task[PreparedSpeechReferences]
+            ReferenceCacheKey, asyncio.Task[PreparedSpeechReferences]
         ],
         reference_task_lock: asyncio.Lock,
     ) -> SpeechBatchResult:
@@ -777,12 +835,12 @@ class SpeechRequestValidator:
         request: CreateSpeechRequest,
         *,
         reference_tasks: dict[
-            _ReferenceCacheKey, asyncio.Task[PreparedSpeechReferences]
+            ReferenceCacheKey, asyncio.Task[PreparedSpeechReferences]
         ],
         reference_task_lock: asyncio.Lock,
     ) -> PreparedSpeechRequest:
         updates = self.prepare_generation_updates(request)
-        cache_key = batch_reference_cache_key(request)
+        cache_key = self.batch_reference_cache_key(request)
         async with reference_task_lock:
             task = reference_tasks.get(cache_key)
             if task is None:
@@ -852,7 +910,7 @@ class SpeechRequestValidator:
         payload.pop("stream", None)
         payload.pop("stream_format", None)
         try:
-            return CreateSpeechRequest.model_validate(payload)
+            return self.request_schema.model_validate(payload)
         except ValidationError as exc:
             raise bad_request(
                 validation_error_message(exc),
@@ -1109,13 +1167,19 @@ class SpeechRequestValidator:
             else:
                 pass
 
-    def normalize_speech_reference(self, reference: SpeechReference) -> SpeechReference:
+    def normalize_speech_reference(
+        self, reference: SpeechReference | str, *, param: str = "references"
+    ) -> SpeechReference:
+        if isinstance(reference, str):
+            reference = SpeechReference(audio_path=reference)
+        else:
+            pass
         updates: dict[str, str | None] = {
             field_name: None for field_name in _REFERENCE_AUDIO_FIELDS
         }
         if reference.data is not None:
             updates.update(
-                SpeechReferenceMediaIO("references.data").load_base64(
+                SpeechReferenceMediaIO(f"{param}.data").load_base64(
                     reference.media_type or "audio/wav", reference.data
                 )
             )
@@ -1126,19 +1190,19 @@ class SpeechRequestValidator:
         if isinstance(reference.audio_path, str):
             updates.update(
                 self.load_media_reference_descriptor(
-                    reference.audio_path, param="references.audio_path"
+                    reference.audio_path, param=f"{param}.audio_path"
                 )
             )
         elif isinstance(reference.ref_audio, str):
             updates.update(
                 self.load_media_reference_descriptor(
-                    reference.ref_audio, param="references.ref_audio"
+                    reference.ref_audio, param=f"{param}.ref_audio"
                 )
             )
         elif isinstance(reference.audio, str):
             updates.update(
                 self.load_media_reference_descriptor(
-                    reference.audio, param="references.audio"
+                    reference.audio, param=f"{param}.audio"
                 )
             )
         else:
@@ -1442,7 +1506,7 @@ def batch_item_error(error: SpeechAPIError, *, index: int) -> SpeechAPIError:
     )
 
 
-def batch_reference_cache_key(request: CreateSpeechRequest) -> _ReferenceCacheKey:
+def batch_reference_cache_key(request: CreateSpeechRequest) -> ReferenceCacheKey:
     references = tuple(
         freeze_reference_value(reference.model_dump(mode="json", exclude_none=True))
         for reference in request.references or ()

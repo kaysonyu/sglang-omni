@@ -33,8 +33,8 @@ PCM_CHANNELS = 1
 STREAMING_WAV_SIZE = 0xFFFFFFFF
 
 
-def create_streaming_wav_header(sample_rate: int) -> bytes:
-    """Describe a mono PCM stream whose final size is not known yet."""
+def create_streaming_wav_header(sample_rate: int, channels: int = 1) -> bytes:
+    """Describe a PCM stream whose final size is not known yet."""
     return struct.pack(
         "<4sI4s4sIHHIIHH4sI",
         b"RIFF",
@@ -43,10 +43,10 @@ def create_streaming_wav_header(sample_rate: int) -> bytes:
         b"fmt ",
         16,
         1,
-        PCM_CHANNELS,
+        channels,
         sample_rate,
-        sample_rate * PCM_CHANNELS * PCM_SAMPLE_WIDTH_BYTES,
-        PCM_CHANNELS * PCM_SAMPLE_WIDTH_BYTES,
+        sample_rate * channels * PCM_SAMPLE_WIDTH_BYTES,
+        channels * PCM_SAMPLE_WIDTH_BYTES,
         PCM_SAMPLE_WIDTH_BYTES * 8,
         b"data",
         STREAMING_WAV_SIZE,
@@ -55,10 +55,11 @@ def create_streaming_wav_header(sample_rate: int) -> bytes:
 
 @dataclass(kw_only=True)
 class SpeechAudioStream:
-    """Encode mono PCM while preserving resampling state across audio chunks."""
+    """Encode PCM while preserving resampling state across audio chunks."""
 
     output_sample_rate: int | None
     speed: float
+    channels: int = field(default=1, init=False)
     emitted_samples: int = field(default=0, init=False)
     source_sample_rate: int | None = field(default=None, init=False)
     resampler: soxr.ResampleStream | None = field(default=None, init=False)
@@ -72,20 +73,6 @@ class SpeechAudioStream:
         assert not self.is_finished
         source_sample_rate = chunk.sample_rate or DEFAULT_SAMPLE_RATE
         assert source_sample_rate > 0
-        if self.source_sample_rate is None:
-            self.source_sample_rate = source_sample_rate
-            if self.sample_rate != source_sample_rate:
-                self.resampler = soxr.ResampleStream(
-                    source_sample_rate, self.sample_rate, num_channels=1
-                )
-            else:
-                pass
-        elif source_sample_rate != self.source_sample_rate:
-            raise RuntimeError(
-                f"Speech stream sample rate changed from {self.source_sample_rate} to {source_sample_rate}"
-            )
-        else:
-            pass
         audio, self.emitted_samples = select_audio_delta(
             chunk.audio_data,
             emitted_samples=self.emitted_samples,
@@ -95,12 +82,28 @@ class SpeechAudioStream:
             return None
         else:
             pass
+        channels = audio.shape[0] if audio.ndim == 2 else 1
+        if self.source_sample_rate is None:
+            self.source_sample_rate = source_sample_rate
+            self.channels = channels
+            if self.sample_rate != source_sample_rate:
+                self.resampler = soxr.ResampleStream(
+                    source_sample_rate, self.sample_rate, num_channels=channels
+                )
+            else:
+                pass
+        elif source_sample_rate != self.source_sample_rate:
+            raise RuntimeError("Speech stream sample rate changed")
+        elif channels != self.channels:
+            raise RuntimeError("Speech stream channel count changed")
+        else:
+            pass
         if self.speed != 1.0:
             audio, _ = apply_speed(audio, self.speed, source_sample_rate)
         else:
             pass
         if self.resampler is not None:
-            audio = self.resampler.resample_chunk(audio)
+            audio = self.resampler.resample_chunk(audio.T).T
         else:
             pass
         return encode_pcm(audio, self.sample_rate) or None
@@ -114,9 +117,14 @@ class SpeechAudioStream:
             return None
         else:
             audio = self.resampler.resample_chunk(
-                np.empty(0, dtype=np.float32), last=True
+                (
+                    np.empty((0, self.channels), dtype=np.float32)
+                    if self.channels > 1
+                    else np.empty(0, dtype=np.float32)
+                ),
+                last=True,
             )
-            return encode_pcm(audio, self.sample_rate) or None
+            return encode_pcm(audio.T, self.sample_rate) or None
 
 
 def create_speech_sse_response(
@@ -124,6 +132,7 @@ def create_speech_sse_response(
     *,
     stream_outcome: SpeechStreamOutcome,
     sample_rate: int,
+    channels: int = 1,
     response_format: Literal["pcm", "wav"],
     enable_speech_sse_named_events: bool,
     headers: dict[str, str],
@@ -145,20 +154,22 @@ def create_speech_sse_response(
                 audio_packets: tuple[bytes, ...]
                 if not emitted_audio and response_format == "wav":
                     audio_packets = (
-                        create_streaming_wav_header(sample_rate),
+                        create_streaming_wav_header(sample_rate, channels),
                         pcm_bytes,
                     )
                 else:
                     audio_packets = (pcm_bytes,)
 
                 duration_seconds += len(pcm_bytes) / (
-                    PCM_SAMPLE_WIDTH_BYTES * PCM_CHANNELS * sample_rate
+                    PCM_SAMPLE_WIDTH_BYTES * channels * sample_rate
                 )
                 for audio_packet in audio_packets:
                     delta = {
                         "type": "speech.audio.delta",
                         "audio": base64.b64encode(audio_packet).decode("ascii"),
                         "response_format": response_format,
+                        "channels": channels,
+                        "sample_rate": sample_rate,
                     }
                     emitted_audio = True
                     yield sse_frame(delta["type"], json.dumps(delta))

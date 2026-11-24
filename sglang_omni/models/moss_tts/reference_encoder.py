@@ -60,7 +60,8 @@ class MossReferenceEncodeHook(
         config = (
             f"n_vq:{n_vq}|sample_rate:{audio_encoder.sample_rate}|"
             f"channels:{audio_encoder.number_channels}|device:{audio_encoder.device}|"
-            f"dtype:{audio_encoder.model.encoder_dtype}"
+            f"dtype:{audio_encoder.model.encoder_dtype}|"
+            f"normalize_loudness:{audio_encoder.should_normalize_loudness}"
         )
         self.encoder_config_hash = hash_bytes(config.encode("utf-8"))
         self.stream: torch.cuda.Stream | None = None

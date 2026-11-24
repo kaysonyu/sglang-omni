@@ -28,6 +28,7 @@ class RecordingEncoder:
         self.number_channels = channels
         self.device = "cpu"
         self.model = SimpleNamespace(encoder_dtype=torch.float32)
+        self.should_normalize_loudness = True
         self.calls: list[list[torch.Tensor]] = []
         self.threads: list[int] = []
         self.entered = threading.Event()
@@ -374,3 +375,16 @@ def test_reference_encoding_uses_dedicated_cuda_stream(
     assert thread != threading.get_ident()
     assert stream.device == device
     assert stream != torch.cuda.default_stream(device)
+
+
+def test_reference_cache_separates_loudness_policies() -> None:
+    """A native-amplitude request must not reuse normalized reference codes."""
+    encoder = RecordingEncoder()
+    normalized = reference_encoder.MossReferenceEncodeHook(
+        encoder, codec_model_path="codec", n_vq=24, cache_enabled=True
+    )
+    encoder.should_normalize_loudness = False
+    native = reference_encoder.MossReferenceEncodeHook(
+        encoder, codec_model_path="codec", n_vq=24, cache_enabled=True
+    )
+    assert normalized.encoder_config_hash != native.encoder_config_hash

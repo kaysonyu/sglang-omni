@@ -208,6 +208,22 @@ def to_numpy(
     raise TypeError(f"Unsupported audio type: {type(audio)}")
 
 
+def normalize_audio_channels(audio: np.ndarray) -> np.ndarray:
+    """Normalize mono or channel-last audio to samples or channels-by-samples."""
+    while audio.ndim > 2 and audio.shape[0] == 1:
+        audio = audio[0]
+    if audio.ndim == 0:
+        return audio.reshape(1)
+    elif audio.ndim == 2:
+        if audio.shape[0] > 2 and audio.shape[-1] <= 2:
+            audio = audio.T
+        else:
+            pass
+        return audio[0] if audio.shape[0] == 1 else audio
+    else:
+        return audio
+
+
 def apply_speed(
     audio: np.ndarray, speed: float, sample_rate: int
 ) -> tuple[np.ndarray, int]:
@@ -229,10 +245,15 @@ def apply_speed(
 
     # Speed up/slow down by changing the effective sample rate
     # Then resample to the original rate
-    new_length = max(int(round(len(audio) / speed)), 1)
-    old_idx = np.arange(len(audio), dtype=np.float64)
-    new_idx = np.linspace(0.0, len(audio) - 1, num=new_length, dtype=np.float64)
-    resampled = np.interp(new_idx, old_idx, audio).astype(np.float32)
+    new_length = max(int(round(audio.shape[-1] / speed)), 1)
+    old_idx = np.arange(audio.shape[-1], dtype=np.float64)
+    new_idx = np.linspace(0.0, audio.shape[-1] - 1, num=new_length, dtype=np.float64)
+    if audio.ndim == 2:
+        resampled = np.stack(
+            [np.interp(new_idx, old_idx, channel) for channel in audio]
+        ).astype(np.float32)
+    else:
+        resampled = np.interp(new_idx, old_idx, audio).astype(np.float32)
     return resampled, sample_rate
 
 
@@ -381,19 +402,7 @@ def select_audio_delta(
 ) -> tuple[np.ndarray | None, int]:
     """Return the un-emitted audio delta from a streaming audio chunk."""
 
-    audio = to_numpy(audio_data)
-    if audio.ndim > 1:
-        audio = audio.squeeze()
-    else:
-        pass
-    if audio.ndim > 1:
-        # Streaming chunks are mono; downmix multi-channel payloads
-        # (e.g. the 48 kHz stereo MOSS-TTS Local codec) instead of
-        # silently dropping channels.
-        channel_axis = 0 if audio.shape[0] < audio.shape[-1] else -1
-        audio = audio.mean(axis=channel_axis).astype("float32")
-    else:
-        pass
+    audio = normalize_audio_channels(to_numpy(audio_data))
 
     total_samples = int(audio.shape[-1]) if audio.ndim else 0
     if not is_terminal:
@@ -404,7 +413,7 @@ def select_audio_delta(
         return None, emitted_samples
     else:
         pass
-    return audio[emitted_samples:], total_samples
+    return audio[..., emitted_samples:], total_samples
 
 
 def encode_audio(
@@ -436,36 +445,9 @@ def encode_audio(
         raise ValueError(sample_rate_error)
     else:
         pass
-    arr = to_numpy(audio)
-
-    if arr.ndim > 1:
-        arr = arr.squeeze()
-    else:
-        pass
-    if arr.ndim > 1:
-        if arr.shape[0] > arr.shape[-1]:
-            arr = arr.T
-        else:
-            pass
-        # note(chenye): Preserve native stereo for supported non-WAV formats;
-        # keep the historical mono behavior for raw PCM and unsupported
-        # channel layouts.
-        if fmt != "wav" and (
-            fmt not in ("mp3", "flac", "opus", "aac") or arr.shape[0] != 2
-        ):
-            arr = arr.mean(axis=0).astype(np.float32)
-        else:
-            pass
-    else:
-        pass
-
+    arr = normalize_audio_channels(to_numpy(audio))
     if speed != 1.0:
-        if arr.ndim > 1:
-            adjusted = [apply_speed(channel, speed, sample_rate) for channel in arr]
-            arr = np.stack([channel for channel, _ in adjusted])
-            sample_rate = adjusted[0][1]
-        else:
-            arr, sample_rate = apply_speed(arr, speed, sample_rate)
+        arr, sample_rate = apply_speed(arr, speed, sample_rate)
     else:
         pass
 

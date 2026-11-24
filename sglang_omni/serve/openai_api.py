@@ -2002,6 +2002,16 @@ def register_speech(app: FastAPI) -> None:
             headers["X-Gen-Text"] = quote(result.text)
         else:
             pass
+        if result.format == "pcm":
+            headers.update(
+                {
+                    "X-Sample-Rate": str(result.sample_rate or DEFAULT_SAMPLE_RATE),
+                    "X-Channels": str(result.channels),
+                    "X-Bit-Depth": "16",
+                }
+            )
+        else:
+            pass
         if result.usage is not None:
             headers.update(
                 {
@@ -2272,7 +2282,9 @@ async def speech_audio_response(
         active_request = True
         try:
             if stream_format == "audio" and response_format == "wav":
-                yield create_streaming_wav_header(audio_stream.sample_rate)
+                yield create_streaming_wav_header(
+                    audio_stream.sample_rate, audio_stream.channels
+                )
             else:
                 pass
             yield first_audio_bytes
@@ -2317,7 +2329,7 @@ async def speech_audio_response(
     headers = {
         "X-Request-Id": request_id,
         "X-Sample-Rate": str(audio_stream.sample_rate),
-        "X-Channels": "1",
+        "X-Channels": str(audio_stream.channels),
         "X-Bit-Depth": "16",
     }
     if stream_format == "sse":
@@ -2325,6 +2337,7 @@ async def speech_audio_response(
             _body(),
             stream_outcome=stream_outcome,
             sample_rate=audio_stream.sample_rate,
+            channels=audio_stream.channels,
             response_format=response_format,
             enable_speech_sse_named_events=enable_speech_sse_named_events,
             headers=headers,

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, TypedDict
 
 from sglang_omni.model_runner.weight_checker import WeightCheckResult
+from sglang_omni.models.moss_tts_moe.config import prism_cache_layout
 from sglang_omni.platforms import current_platform
 from sglang_omni.quantization import (
     needs_quant_config_normalization,
@@ -71,6 +72,7 @@ _ARCH_CONFIG_MAP: dict[str, tuple[str, str | None]] = {
     "Qwen3ASRForConditionalGeneration": ("thinker_config", "text_config"),
     "FunAsrNanoForConditionalGeneration": ("text_config", None),
     "Qwen3TTSTalker": ("talker_config", None),
+    "MossTTSMoESGLangModel": ("language_config", None),
     "MossTTSDelaySGLangModel": ("language_config", None),
     "MossTTSLocalSGLangModel": ("language_config", None),
     "MossTranscribeDiarizeForConditionalGeneration": ("text_config", None),
@@ -252,7 +254,14 @@ class ModelWorker:
         # note(ratish): SGLang sizes the KV pool from the larger of these two
         # and set the second from the root text config at construction.
         model_config.num_attention_layers = text_cfg.num_hidden_layers
-        if arch == "MingTTSSGLangModel":
+        if arch == "MossTTSMoESGLangModel":
+            cache_layers = len(prism_cache_layout(model_config.hf_config))
+            model_config.num_hidden_layers = cache_layers
+            model_config.num_attention_layers = cache_layers
+            model_config.head_dim = int(text_cfg.head_dim)
+            model_config.v_head_dim = model_config.head_dim
+            model_config.vocab_size = int(text_cfg.vocab_size)
+        elif arch == "MingTTSSGLangModel":
             model_config.head_dim = int(text_cfg.head_dim)
             model_config.v_head_dim = model_config.head_dim
             model_config.vocab_size = int(text_cfg.vocab_size)

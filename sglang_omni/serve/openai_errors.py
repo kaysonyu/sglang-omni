@@ -8,6 +8,7 @@ import re
 from sglang_omni.admission import QueueFullError
 
 _BAD_REQUEST_MARKERS = (
+    "Invalid MOSS-TTS MoE input:",
     "Unsupported language:",
     "longer than the model's context length",
     "Requested token count exceeds the model's maximum context length",

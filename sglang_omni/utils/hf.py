@@ -414,3 +414,20 @@ def instantiate_module(
         else:
             pass
         return module_cls(config)
+
+
+def try_resolve_moss_tts_moe(repo_id: str, revision: str | None = None) -> str | None:
+    """Distinguish sparse MOSS-TTS checkpoints from the dense architecture."""
+    raw = load_raw_config(repo_id, revision=revision)
+    if raw is None:
+        return None
+    else:
+        pass
+    architectures = raw.get("architectures") or []
+    if (
+        raw.get("model_type") == "moss_tts_prism"
+        or "MossTTSPrismModel" in architectures
+    ) and bool(raw.get("prism_moe_layers")):
+        return "MossTTSMoEModel"
+    else:
+        return None
