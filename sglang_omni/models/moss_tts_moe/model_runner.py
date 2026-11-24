@@ -34,7 +34,7 @@ def prism_request_inputs(
         return data.prompt
     else:
         pass
-    codes = torch.stack(data.output_codes if prefill else data.output_codes[-1:])
+    codes = torch.stack(data.output_codes if prefill else data.output_codes[-1:]).cpu()
     count = len(codes)
     generated = {
         "input_ids": torch.cat(
@@ -66,29 +66,18 @@ def prism_request_inputs(
 class MossTTSMoEModelRunner(ModelRunner):
     def prepare(self, requests: list[SchedulerRequest], *, prefill: bool) -> None:
         request_states = [request.data for request in requests]
-        pieces = [
-            prism_request_inputs(data, self.model.config, prefill=prefill)
-            for data in request_states
-        ]
-        indices = []
-        offset = 0
-        for piece, data in zip(pieces, request_states):
-            length = len(piece["input_ids"])
-            if prefill:
-                assert data.req.prefix_len == 0
-                assert data.req.extend_len == length
-            else:
-                pass
-            offset += length
-            indices.append(offset - 1)
         device = self.model.device
         params = [data.state.generation_kwargs for data in request_states]
         decode = self.model.decode_inputs
         batch_size = len(request_states)
         if not prefill and decode is not None:
-            decode.rows[:batch_size].copy_(
-                torch.cat([piece["input_ids"] for piece in pieces])
-            )
+            frames = [data.output_codes[-1] for data in request_states]
+            if any(frame.device.type != "cpu" for frame in frames):
+                frames = [frame.to(device) for frame in frames]
+            else:
+                pass
+            decode.rows[:batch_size, 0].fill_(self.model.config.text_pad_idx)
+            decode.rows[:batch_size, 1:].copy_(torch.stack(frames))
             for target, value in (
                 (decode.temperature, [p["audio_temperature"] for p in params]),
                 (decode.top_p, [p["audio_top_p"] for p in params]),
@@ -111,10 +100,13 @@ class MossTTSMoEModelRunner(ModelRunner):
                 history = torch.zeros(
                     (batch_size, self.model.n_vq, self.model.config.speech_vocab_size),
                     dtype=torch.bool,
+                    device=device,
                 )
                 for row, data in enumerate(request_states):
                     if data.output_codes:
-                        history[row].scatter_(1, torch.stack(data.output_codes).T, True)
+                        history[row].scatter_(
+                            1, torch.stack(data.output_codes).T.to(device), True
+                        )
                     else:
                         pass
                 decode.history[:batch_size].copy_(history)
@@ -124,6 +116,21 @@ class MossTTSMoEModelRunner(ModelRunner):
         else:
             pass
 
+        pieces = [
+            prism_request_inputs(data, self.model.config, prefill=prefill)
+            for data in request_states
+        ]
+        indices = []
+        offset = 0
+        for piece, data in zip(pieces, request_states):
+            length = len(piece["input_ids"])
+            if prefill:
+                assert data.req.prefix_len == 0
+                assert data.req.extend_len == length
+            else:
+                pass
+            offset += length
+            indices.append(offset - 1)
         temperatures = torch.tensor(
             [p["audio_temperature"] for p in params], device=device
         )

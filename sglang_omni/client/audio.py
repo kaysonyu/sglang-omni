@@ -170,26 +170,27 @@ def audio_encoding_unavailable_reason(response_format: str) -> str | None:
     return None
 
 
-def to_numpy(
-    audio: object,
-) -> np.ndarray:
-    """Convert audio data to a numpy float32 array.
+def to_numpy(audio: object) -> np.ndarray:
+    """Return a float32 waveform, scaling signed PCM16 to unit amplitude."""
+    waveform = as_waveform(audio)
+    if waveform.dtype == np.int16:
+        return waveform.astype(np.float32) / 32768.0
+    else:
+        return waveform
 
-    Accepts:
-    - numpy ndarray
-    - torch Tensor
-    - list / tuple of numbers
-    - bytes (assumed 16-bit PCM)
-    """
-    if isinstance(audio, np.ndarray):
-        return audio.astype(np.float32, copy=False)
+
+def as_waveform(audio: object) -> np.ndarray:
+    """Keep native PCM16 samples available for direct encoding."""
+    if hasattr(audio, "cpu") and hasattr(audio, "numpy"):
+        tensor = audio.detach().cpu()
+        audio = (tensor.float() if tensor.is_floating_point() else tensor).numpy()
     else:
         pass
-
-    # torch Tensor
-    if hasattr(audio, "cpu") and hasattr(audio, "numpy"):
-        arr = audio.detach().cpu().float().numpy()
-        return arr.astype(np.float32, copy=False)
+    if isinstance(audio, np.ndarray):
+        if audio.dtype == np.int16:
+            return audio
+        else:
+            return audio.astype(np.float32, copy=False)
     else:
         pass
 
@@ -200,16 +201,16 @@ def to_numpy(
 
     if isinstance(audio, bytes):
         # Assume 16-bit signed PCM
-        arr = np.frombuffer(audio, dtype="<i2")
-        return (arr.astype(np.float32) / 32768.0).astype(np.float32)
+        return np.frombuffer(audio, dtype="<i2")
     else:
         pass
 
     raise TypeError(f"Unsupported audio type: {type(audio)}")
 
 
-def normalize_audio_channels(audio: np.ndarray) -> np.ndarray:
+def normalize_audio_channels(audio: object) -> np.ndarray:
     """Normalize mono or channel-last audio to samples or channels-by-samples."""
+    audio = as_waveform(audio)
     while audio.ndim > 2 and audio.shape[0] == 1:
         audio = audio[0]
     if audio.ndim == 0:
@@ -243,6 +244,8 @@ def apply_speed(
     else:
         pass
 
+    audio = to_numpy(audio)
+
     # Speed up/slow down by changing the effective sample rate
     # Then resample to the original rate
     new_length = max(int(round(audio.shape[-1] / speed)), 1)
@@ -259,15 +262,8 @@ def apply_speed(
 
 def encode_wav(audio: np.ndarray, sample_rate: int) -> bytes:
     """Encode audio as a WAV file (16-bit PCM)."""
-    # Clamp to [-1, 1]
-    audio = np.clip(audio, -1.0, 1.0)
-    pcm = (audio * 32767.0).astype(np.int16)
-    if pcm.ndim == 2:
-        num_channels = int(pcm.shape[0])
-        pcm_bytes = np.ascontiguousarray(pcm.T).tobytes()
-    else:
-        num_channels = 1
-        pcm_bytes = pcm.tobytes()
+    num_channels = audio.shape[0] if audio.ndim == 2 else 1
+    pcm_bytes = encode_pcm(audio, sample_rate)
 
     bits_per_sample = 16
     byte_rate = sample_rate * num_channels * bits_per_sample // 8
@@ -302,12 +298,13 @@ def encode_wav(audio: np.ndarray, sample_rate: int) -> bytes:
 
 
 def resample_linear(audio: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
+    audio = to_numpy(audio)
     if orig_sr == target_sr:
-        return audio.astype(np.float32, copy=False)
+        return audio
     else:
         pass
     if audio.size == 0:
-        return audio.astype(np.float32, copy=False)
+        return audio
     else:
         pass
     sample_count = audio.shape[-1]
@@ -333,6 +330,7 @@ def encode_with_pyav(
 ) -> bytes:
     import av
 
+    audio = to_numpy(audio)
     buf = io.BytesIO()
     container = av.open(buf, mode="w", format=container_format)
 
@@ -383,10 +381,13 @@ def encode_with_pyav(
     return buf.getvalue()
 
 
-def encode_pcm(audio: np.ndarray, sample_rate: int) -> bytes:
+def encode_pcm(audio: object, sample_rate: int) -> bytes:
     """Encode audio as raw 16-bit PCM bytes."""
-    audio = np.clip(audio, -1.0, 1.0)
-    pcm = (audio * 32767.0).astype(np.int16)
+    audio = as_waveform(audio)
+    if audio.dtype == np.int16:
+        pcm = audio.astype("<i2", copy=False)
+    else:
+        pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2")
     if pcm.ndim == 2:
         pcm = np.ascontiguousarray(pcm.T)
     else:
@@ -402,7 +403,7 @@ def select_audio_delta(
 ) -> tuple[np.ndarray | None, int]:
     """Return the un-emitted audio delta from a streaming audio chunk."""
 
-    audio = normalize_audio_channels(to_numpy(audio_data))
+    audio = normalize_audio_channels(audio_data)
 
     total_samples = int(audio.shape[-1]) if audio.ndim else 0
     if not is_terminal:
@@ -445,14 +446,14 @@ def encode_audio(
         raise ValueError(sample_rate_error)
     else:
         pass
-    arr = normalize_audio_channels(to_numpy(audio))
+    arr = normalize_audio_channels(audio)
     if speed != 1.0:
         arr, sample_rate = apply_speed(arr, speed, sample_rate)
     else:
         pass
 
     if output_sample_rate is not None and output_sample_rate != sample_rate:
-        arr = soxr.resample(arr.T, sample_rate, output_sample_rate).T
+        arr = soxr.resample(to_numpy(arr).T, sample_rate, output_sample_rate).T
         sample_rate = output_sample_rate
     else:
         pass

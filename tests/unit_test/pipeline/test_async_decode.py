@@ -1364,6 +1364,7 @@ def scaffold_resolve_before_prefill(
     s.enable_hisparse = False
     s.min_free_slots_delayer = None
     s.prefill_coalesce_requests = 0
+    s.prefill_coalesce_by_capacity = False
     s.running_batch = RunningBatch(2)
     s.get_num_allocatable_reqs = lambda running_bs, running_batch: 4
     s.waiting_queue = [object()]

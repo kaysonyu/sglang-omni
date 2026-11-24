@@ -4,14 +4,24 @@
 from __future__ import annotations
 
 from functools import partial
+from pathlib import Path
 from typing import Protocol
 
 from sglang.srt.arg_groups.model_override_base import resolved_view
+from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.layers.attention.flashattention_backend import FlashAttentionBackend
+from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.server_args import ServerArgs
 
 from sglang_omni.model_runner.model_worker import ModelWorker
 from sglang_omni.models.moss_tts.engine_builder import MossTtsEngineBuilder
+from sglang_omni.models.moss_tts_moe.gpu_codes_runner import (
+    GpuCodesOutputBuilder,
+    GpuCodesRunner,
+    MoEScheduler,
+)
 from sglang_omni.models.moss_tts_moe.model_runner import MossTTSMoEModelRunner
 from sglang_omni.models.moss_tts_moe.request_builders import (
     MoERequestData,
@@ -25,7 +35,7 @@ from sglang_omni.models.moss_tts_moe.sglang_model import (
     MossTTSMoESGLangModel,
 )
 from sglang_omni.proto import StagePayload
-from sglang_omni.scheduling.engine_factory import TtsEngineBuilder
+from sglang_omni.scheduling.engine_factory import SchedulerExtras, TtsEngineBuilder
 from sglang_omni.scheduling.generation_batch_policy import get_decode_cuda_graph_bs
 from sglang_omni.scheduling.sglang_backend.output_processor import SGLangOutputProcessor
 
@@ -38,6 +48,21 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
     model_name = "MOSS-TTS MoE"
     model_arch_override = "MossTTSMoESGLangModel"
     supports_breakable_prefill_cuda_graph = True
+
+    def __init__(
+        self,
+        *,
+        total_gpu_memory_fraction: float | None = None,
+        gpu_codes_root: Path | None = None,
+        initial_chunk_frames: int = 4,
+        refill_chunk_frames: int | None = 10,
+        stream_chunk_frames: int = 25,
+    ) -> None:
+        super().__init__(total_gpu_memory_fraction=total_gpu_memory_fraction)
+        self.gpu_codes_root = gpu_codes_root
+        self.initial_chunk_frames = initial_chunk_frames
+        self.refill_chunk_frames = refill_chunk_frames
+        self.stream_chunk_frames = stream_chunk_frames
 
     def generation_defaults(self, *, dtype: str) -> dict[str, str | int | bool]:
         return {
@@ -81,7 +106,51 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
     def make_model_runner(
         self, model_worker: ModelWorker, output_proc: SGLangOutputProcessor
     ) -> MossTTSMoEModelRunner:
-        return MossTTSMoEModelRunner(model_worker, output_proc)
+        if (
+            self.gpu_codes_root is not None
+            and model_worker.model_runner.model.device.type == "cuda"
+        ):
+            return GpuCodesRunner(model_worker, output_proc, self.gpu_codes_root)
+        else:
+            return MossTTSMoEModelRunner(model_worker, output_proc)
+
+    def make_scheduler(
+        self,
+        *,
+        model_worker: ModelWorker,
+        tree_cache: BasePrefixCache,
+        req_to_token_pool: ReqToTokenPool,
+        token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
+        server_args: ServerArgs,
+        model_config: ModelConfig,
+        model_runner: MossTTSMoEModelRunner,
+        request_builder: partial[MoERequestData],
+        result_adapter: MoEResultAdapter,
+    ) -> MoEScheduler:
+        extras = self.extra_scheduler_kwargs()
+        producer = (
+            model_runner.producer if isinstance(model_runner, GpuCodesRunner) else None
+        )
+        if producer is not None:
+            extras["stream_output_builder"] = GpuCodesOutputBuilder(producer)
+        else:
+            pass
+        return MoEScheduler(
+            tp_worker=model_worker,
+            tree_cache=tree_cache,
+            req_to_token_pool=req_to_token_pool,
+            token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            server_args=server_args,
+            model_config=model_config,
+            model_runner=model_runner,
+            request_builder=request_builder,
+            result_adapter=result_adapter,
+            abort_callback=(
+                partial(producer.finish, aborted=True) if producer is not None else None
+            ),
+            request_finished_callback=producer.finish if producer is not None else None,
+            **extras,
+        )
 
     def setup_model(
         self,
@@ -123,9 +192,18 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
     def make_adapters(
         self, model: MossTTSMoESGLangModel
     ) -> tuple[partial[MoERequestData], MoEResultAdapter]:
-        return partial(build_prism_request, model=model), apply_prism_result
+        return (
+            partial(
+                build_prism_request,
+                model=model,
+                initial_chunk_frames=self.initial_chunk_frames,
+                refill_chunk_frames=self.refill_chunk_frames,
+                stream_chunk_frames=self.stream_chunk_frames,
+            ),
+            apply_prism_result,
+        )
 
-    def extra_scheduler_kwargs(self) -> dict[str, bool | MoEStreamOutputBuilder]:
+    def extra_scheduler_kwargs(self) -> SchedulerExtras[MoERequestData]:
         return {
             "enable_async_decode": False,
             "stream_output_builder": MoEStreamOutputBuilder(),

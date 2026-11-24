@@ -24,12 +24,15 @@ from sglang_omni.models.moss_tts.attention import (
     PACKED_FLASH_ATTENTION_BACKEND,
     SDPA_ATTENTION_BACKEND,
     AttentionBackendResolution,
+    AttentionStreamingState,
     LocalCausalFlashPlan,
     MossAudioTokenizerAttention,
     MossAudioTokenizerStreamingModule,
     MossPackedRopeCache,
     PositionIdsCache,
     StreamingExecutionContext,
+    StreamingFlashMetadata,
+    StreamingPositions,
     merge_attention_backend_resolutions,
     pack_padded_sequence,
     pack_padded_sequence_from_host_lengths,
@@ -39,6 +42,10 @@ from sglang_omni.models.moss_tts.attention import (
     unpack_unpadded_sequence,
     validate_attention_backend,
     warmup_packed_attention,
+)
+from sglang_omni.models.moss_tts.vocoder_kernels import (
+    scaled_residual_add,
+    streaming_layer_norm,
 )
 from sglang_omni.models.moss_tts.vocoder_quantizer import (
     MossAudioTokenizerQuantizerDecoder,
@@ -168,6 +175,8 @@ class PackedAttentionKwargs(TypedDict, total=False):
 class AttentionKwargs(PackedAttentionKwargs, total=False):
     input_lengths: torch.Tensor | None
     execution_context: StreamingExecutionContext | None
+    streaming_flash: StreamingFlashMetadata | None
+    streaming_positions: StreamingPositions | None
 
 
 class MossAudioTokenizerTransformerLayer(nn.Module):
@@ -342,6 +351,43 @@ class MossAudioTokenizerTransformerLayer(nn.Module):
     def forward(
         self, x: torch.Tensor, **kwargs: Unpack[AttentionKwargs]
     ) -> torch.Tensor:
+        if (
+            kwargs.get("execution_context") is not None
+            and x.is_cuda
+            and x.is_contiguous()
+            and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and not torch.is_grad_enabled()
+            and torch.is_autocast_enabled("cuda")
+            and isinstance(self.norm1, nn.LayerNorm)
+            and isinstance(self.norm2, nn.LayerNorm)
+            and isinstance(self.layer_scale_1, LayerScale)
+            and isinstance(self.layer_scale_2, LayerScale)
+        ):
+            # note (Zhang Yiyang): Fold projection casts into norms while keeping FP32 residuals.
+            output_dtype = torch.get_autocast_dtype("cuda")
+            normalized, _ = streaming_layer_norm(
+                x,
+                self.norm1.weight,
+                self.norm1.bias,
+                self.norm1.eps,
+                output_dtype,
+            )
+            values = self.self_attn(normalized, **kwargs)
+            normalized, residual = streaming_layer_norm(
+                values,
+                self.norm2.weight,
+                self.norm2.bias,
+                self.norm2.eps,
+                output_dtype,
+                residual=x,
+                scale=self.layer_scale_1.scale,
+            )
+            assert residual is not None
+            return scaled_residual_add(
+                residual, self.ffn(normalized), self.layer_scale_2.scale, torch.float32
+            )
+        else:
+            pass
         residual = x
         x = self.norm1(x)
         x = residual.to(x) + self.layer_scale_1(self.self_attn(x, **kwargs))
@@ -498,6 +544,27 @@ class MossAudioTokenizerTransformer(MossAudioTokenizerStreamingModule):
                 dtype=x.dtype,
             )
             x = x + self.positional_scale * pos_emb
+        else:
+            pass
+        if execution_context is not None:
+            # note (Zhang Yiyang): Snapshot the group's positions before the first layer advances its slots.
+            attention = self.layers[0].self_attn
+            if attention.uses_direct_slot_attention(
+                x.device, attention.get_backend_dtype(x)
+            ):
+                attention_state = attention.streaming_state
+                assert isinstance(attention_state, AttentionStreamingState)
+                kwargs["streaming_positions"] = StreamingPositions.from_offsets(
+                    attention_state.offset.index_select(
+                        0, execution_context.state_slot_ids
+                    ),
+                    x.shape[1],
+                    kwargs.get("input_lengths"),
+                )
+            else:
+                kwargs["streaming_flash"] = attention.prepare_streaming_flash(
+                    x, execution_context
+                )
         else:
             pass
         for layer in self.layers:
@@ -1997,6 +2064,18 @@ def load_moss_audio_encoder(
     return MossAudioEncoder(model, device=str(device))
 
 
+@dataclass(kw_only=True)
+class DecoderSlotStatePool:
+    """Resettable decoder state stacked across modules; each module's state is a view of one row.
+
+    exec_masks is [streaming modules, slots], offsets is [attention layers, slots], and each cached_positions tensor is [attention layers, slots, context] for one context length.
+    """
+
+    exec_masks: torch.Tensor
+    offsets: torch.Tensor
+    cached_positions_by_context: list[torch.Tensor]
+
+
 class MossAudioTokenizerVocoder(MossAudioTokenizerStreamingModule):
     """Inference-only MOSS quantizer and waveform decoder."""
 
@@ -2070,6 +2149,7 @@ class MossAudioTokenizerVocoder(MossAudioTokenizerStreamingModule):
         # Note (Zhang Yiyang): Keep persistent decoder state separate from the
         # scheduler's compact execution width.
         self.decoder_streaming_modules: list[MossAudioTokenizerStreamingModule] = []
+        self.decoder_slot_state_pool: DecoderSlotStatePool | None = None
         self.decoder_state_capacity = 0
         self.decoder_real_state_capacity = 0
 
@@ -2105,14 +2185,71 @@ class MossAudioTokenizerVocoder(MossAudioTokenizerStreamingModule):
             )
         else:
             pass
+        attention_modules = [
+            module
+            for module in modules
+            if isinstance(module, MossAudioTokenizerAttention)
+        ]
+        slot_state_pool: DecoderSlotStatePool | None = None
         try:
             for module in modules:
                 module.streaming_state = module.init_streaming_state(total_capacity)
+            if not attention_modules or any(
+                module.context is None for module in attention_modules
+            ):
+                # note (zhaochenyang20): unbounded caches grow by reallocation, so their positions cannot be views of a fixed pool.
+                pass
+            else:
+                states = [module.streaming_state for module in modules]
+                exec_masks = torch.stack([state.exec_mask for state in states])
+                for index, state in enumerate(states):
+                    state.exec_mask = exec_masks[index]
+                attention_states = [
+                    module.streaming_state for module in attention_modules
+                ]
+                offsets = torch.stack([state.offset for state in attention_states])
+                cached_positions_by_context: list[torch.Tensor] = []
+                for context in sorted({module.context for module in attention_modules}):
+                    context_states = [
+                        module.streaming_state
+                        for module in attention_modules
+                        if module.context == context
+                    ]
+                    cached_positions = torch.full(
+                        (len(context_states), total_capacity, context),
+                        -1,
+                        device=offsets.device,
+                        dtype=torch.long,
+                    )
+                    for index, state in enumerate(context_states):
+                        state.cached_positions = cached_positions[index]
+                    cached_positions_by_context.append(cached_positions)
+                for index, state in enumerate(attention_states):
+                    state.offset = offsets[index]
+                slot_state_pool = DecoderSlotStatePool(
+                    exec_masks=exec_masks,
+                    offsets=offsets,
+                    cached_positions_by_context=cached_positions_by_context,
+                )
         except BaseException:
             for module in modules:
                 module.streaming_state = None
             raise
         self.decoder_streaming_modules = modules
+        self.decoder_slot_state_pool = slot_state_pool
+        if slot_state_pool is None:
+            logger.info(
+                f"MOSS-Audio-Tokenizer decoder slot reset fills each of "
+                f"{len(modules)} streaming modules separately"
+            )
+        else:
+            context_group_count = len(slot_state_pool.cached_positions_by_context)
+            logger.info(
+                f"MOSS-Audio-Tokenizer decoder slot reset pooled: "
+                f"{len(modules)} streaming modules, {len(attention_modules)} "
+                f"attention layers, {context_group_count} context groups, "
+                f"{2 + context_group_count} fills per reset"
+            )
 
     def initialize_decoder_state_pool(
         self,
@@ -2139,6 +2276,11 @@ class MossAudioTokenizerVocoder(MossAudioTokenizerStreamingModule):
         self.start_decoder_state_pool(total_capacity)
         self.decoder_state_capacity = total_capacity
         self.decoder_real_state_capacity = state_capacity
+        logger.info(
+            f"MOSS-Audio-Tokenizer streaming decoder state pool: {state_capacity} "
+            f"real + {scratch_capacity} scratch slots; padding rows are zeroed once "
+            "at the codec output, not after every attention layer"
+        )
 
     def close_decoder_state_pool(self) -> None:
         """Release all decoder streaming state and its persistent cache rows."""
@@ -2149,6 +2291,7 @@ class MossAudioTokenizerVocoder(MossAudioTokenizerStreamingModule):
         for module in reversed(self.decoder_streaming_modules):
             module.streaming_state = None
         self.decoder_streaming_modules = []
+        self.decoder_slot_state_pool = None
         self.decoder_state_capacity = 0
         self.decoder_real_state_capacity = 0
 
@@ -2198,15 +2341,22 @@ class MossAudioTokenizerVocoder(MossAudioTokenizerStreamingModule):
                 pass
         else:
             pass
-        for module in self.decoder_streaming_modules:
-            state = module.streaming_state
-            if state is None:
-                raise RuntimeError(
-                    "MOSS-Audio-Tokenizer decoder streaming state was unexpectedly closed"
-                )
-            else:
-                pass
-            state.reset_slots(state_slot_ids)
+        slot_state_pool = self.decoder_slot_state_pool
+        if slot_state_pool is not None:
+            slot_state_pool.exec_masks.index_fill_(1, state_slot_ids, True)
+            slot_state_pool.offsets.index_fill_(1, state_slot_ids, 0)
+            for cached_positions in slot_state_pool.cached_positions_by_context:
+                cached_positions.index_fill_(1, state_slot_ids, -1)
+        else:
+            for module in self.decoder_streaming_modules:
+                state = module.streaming_state
+                if state is None:
+                    raise RuntimeError(
+                        "MOSS-Audio-Tokenizer decoder streaming state was unexpectedly closed"
+                    )
+                else:
+                    pass
+                state.reset_slots(state_slot_ids)
 
     def validate_decoder_streaming_inputs(
         self,
@@ -2280,10 +2430,10 @@ class MossAudioTokenizerVocoder(MossAudioTokenizerStreamingModule):
                 raise ValueError("valid state_slot_ids must be unique")
             else:
                 pass
-            if bool(torch.any(codes_lengths[valid_rows] != frame_count)):
-                raise ValueError(
-                    f"valid rows must use the full execution length {frame_count}"
-                )
+            if bool(torch.any(codes_lengths[valid_rows] <= 0)) or bool(
+                torch.any(codes_lengths[valid_rows] > frame_count)
+            ):
+                raise ValueError(f"valid rows must have lengths in [1, {frame_count}]")
             else:
                 pass
             if bool(torch.any(codes_lengths[~valid_rows] != 0)):
@@ -2464,6 +2614,11 @@ def load_moss_audio_vocoder(
         device=device,
     )
     model.quantizer.build_decode_cache()
+    assert model.quantizer.decode_cache is not None
+    if model.quantizer.decode_cache.enable_fused_prologue():
+        logger.info("MOSS-Audio-Tokenizer fused RVQ decode prologue enabled")
+    else:
+        pass
     model.decoder = load_moss_audio_component(
         model.decoder,
         resolved_path,

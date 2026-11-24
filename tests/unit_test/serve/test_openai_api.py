@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import logging
 import os
 import struct
+import wave
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, Literal
@@ -5175,14 +5177,20 @@ def test_speech_empty_generation_error_allows_next_request(stream: bool) -> None
         (7350, "sse", "wav", 24),
     ],
 )
+@pytest.mark.parametrize("pcm16", [False, True])
 def test_speech_output_sample_rate_matches_buffered_and_streamed_audio(
     output_sample_rate: int | None,
     transport: Literal["buffered", "audio", "sse"],
     response_format: Literal["pcm", "wav"],
     sample_count: int,
+    pcm16: bool,
 ) -> None:
     """Chunk boundaries and cumulative terminal audio must not change the resampled output."""
     audio = np.linspace(-0.5, 0.5, sample_count, dtype=np.float32)
+    if pcm16:
+        audio = (audio * 32767).astype(np.int16)
+    else:
+        pass
     speech_client = FixedSpeechClient(audio)
     client = TestClient(create_app(speech_client, model_name="tts"))
     payload = {
@@ -5260,3 +5268,73 @@ def test_resampled_stream_rate_change_fails_before_first_output() -> None:
     assert speech_client.closed is True
     assert len(speech_client.aborted) == 1
     assert app.state.speech_stream_outcomes.get(speech_client.aborted[0]) is None
+
+
+@pytest.mark.parametrize("stream_format", ["audio", "sse", "wav", "pcm"])
+@pytest.mark.parametrize("pcm16", [False, True])
+def test_speech_preserves_native_stereo(stream_format: str, pcm16: bool) -> None:
+    audio = np.stack([np.full(7, 0.25), np.full(7, -0.5)]).astype(np.float32)
+    if pcm16:
+        audio = (audio * 32767).astype(np.int16)
+
+    class StereoSpeechClient(SuccessfulSpeechClient):
+        speech = Client.speech
+
+        async def generate(
+            self, request: GenerateRequest, request_id: str
+        ) -> AsyncIterator[GenerateChunk]:
+            if request.stream:
+                for offset in (0, 3):
+                    yield GenerateChunk(
+                        request_id=request_id,
+                        audio_data=audio[:, offset : offset + 3],
+                        sample_rate=48000,
+                    )
+            else:
+                pass
+            yield GenerateChunk(
+                request_id=request_id,
+                audio_data=audio,
+                sample_rate=48000,
+                finish_reason="stop",
+            )
+
+    streaming = stream_format in ("audio", "sse")
+    payload = {
+        "input": "hello",
+        "stream": streaming,
+        "response_format": "pcm" if streaming else stream_format,
+    }
+    if streaming:
+        payload["stream_format"] = stream_format
+    else:
+        pass
+    with TestClient(create_app(StereoSpeechClient(), model_name="tts")) as client:
+        response = client.post("/v1/audio/speech", json=payload)
+    assert response.status_code == 200
+    if stream_format == "wav":
+        with wave.open(io.BytesIO(response.content)) as wav:
+            assert wav.getframerate() == 48000
+            assert wav.getnchannels() == 2
+            pcm = wav.readframes(wav.getnframes())
+    else:
+        assert response.headers["x-sample-rate"] == "48000"
+        assert response.headers["x-channels"] == "2"
+        assert response.headers["x-bit-depth"] == "16"
+        if stream_format == "sse":
+            events = [
+                json.loads(line[6:])
+                for line in response.text.splitlines()
+                if line.startswith("data: ")
+            ]
+            pcm = b"".join(
+                base64.b64decode(event["audio"])
+                for event in events
+                if event["type"] == "speech.audio.delta"
+            )
+            assert events[-1]["type"] == "speech.audio.done"
+        else:
+            pcm = response.content
+    np.testing.assert_array_equal(
+        np.frombuffer(pcm, dtype="<i2").reshape(-1, 2), np.tile([8191, -16383], (7, 1))
+    )

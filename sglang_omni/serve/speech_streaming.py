@@ -21,6 +21,7 @@ from sglang_omni.client.audio import (
     apply_speed,
     encode_pcm,
     select_audio_delta,
+    to_numpy,
 )
 from sglang_omni.client.types import GenerateChunk
 from sglang_omni.serve.protocol import SpeechStreamOutcome
@@ -103,7 +104,7 @@ class SpeechAudioStream:
         else:
             pass
         if self.resampler is not None:
-            audio = self.resampler.resample_chunk(audio.T).T
+            audio = self.resampler.resample_chunk(to_numpy(audio).T).T
         else:
             pass
         return encode_pcm(audio, self.sample_rate) or None

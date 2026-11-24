@@ -13,18 +13,29 @@ from typing import Literal
 
 import torch
 import torch.nn.functional as F
-from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
+from sgl_kernel.flash_attn import get_scheduler_metadata
+from sglang.kernels.ops.attention.flash_attention import (
+    flash_attn_varlen_func,
+    flash_attn_with_kvcache,
+)
 from sglang.kernels.ops.attention.flash_attention_v3 import _is_fa3_supported
 from sglang.kernels.ops.attention.flash_attention_v4 import (
     is_flash_attention_v4_available,
 )
 from torch import nn
 
+from sglang_omni.models.moss_tts.slot_attention import (
+    MAX_SLOT_CONTEXT,
+    commit_current_slot_keys,
+    direct_slot_attention,
+    supports_direct_slot_attention,
+)
 from sglang_omni.models.moss_tts.vocoder_kernels import (
     apply_exact_interleaved_rope_inplace,
     can_fuse_streaming_kv,
     commit_streaming_kv_,
     gather_streaming_kv,
+    prepare_streaming_attention,
 )
 
 # note (Zhang Yiyang): Bound SDPA fallback memory with query chunks.
@@ -261,10 +272,40 @@ def gather_local_flash_kv(
 
 @dataclass(frozen=True)
 class StreamingExecutionContext:
-    """Map execution rows to persistent slots; padding rows do not advance state."""
+    """Map execution rows to persistent slots; padding rows do not advance state.
+
+    Padding rows' layer outputs are unspecified: no valid row or persistent state reads them, and the codec zeroes their audio once at its output.
+    """
 
     state_slot_ids: torch.Tensor
     valid_rows: torch.Tensor
+
+
+@dataclass(frozen=True)
+class StreamingPositions:
+    query: torch.Tensor
+    rope: torch.Tensor
+
+    @classmethod
+    def from_offsets(
+        cls, offsets: torch.Tensor, frames: int, lengths: torch.Tensor | None
+    ) -> StreamingPositions:
+        steps = torch.arange(frames, device=offsets.device)
+        query = offsets[:, None] + steps
+        # note (Zhang Yiyang): Padded queries keep their chronological position for attention, but must not index beyond the RoPE table.
+        rope = (
+            query
+            if lengths is None
+            else query.masked_fill(steps >= lengths[:, None], 0)
+        )
+        return cls(query, rope)
+
+
+@dataclass(frozen=True, kw_only=True)
+class StreamingFlashMetadata:
+    cache_seqlens: torch.Tensor
+    left_padding: torch.Tensor
+    scheduler: torch.Tensor
 
 
 @dataclass
@@ -683,19 +724,13 @@ def apply_cached_packed_rope(
 def apply_cached_streaming_rope(
     q: torch.Tensor,
     k: torch.Tensor,
-    offset: torch.Tensor,
+    offset: torch.Tensor | None = None,
     *,
     cache: MossPackedRopeCache,
+    input_lengths: torch.Tensor | None = None,
+    position_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Apply source-equivalent RoPE to dense streaming rows from a fixed table.
-
-    The regular codec implementation creates frequencies, phases, and two
-    rotation graphs for every transformer layer and every decode step.  The
-    packed cache already contains the exact FP32 table used by the reference
-    implementation, so flattening ``[B, H, T, D]`` into token-major rows lets
-    us reuse the one-kernel CUDA path.  ``offset`` remains a device tensor, which
-    keeps this helper capture-safe.
-    """
+    """Rotate streaming rows using the stage's indices, or per-row offsets for standalone calls."""
     if q.shape != k.shape:
         raise ValueError(
             f"Expected k.shape == q.shape, got k={tuple(k.shape)} q={tuple(q.shape)}"
@@ -709,10 +744,21 @@ def apply_cached_streaming_rope(
     else:
         pass
     batch_size, num_heads, sequence_length, head_dim = q.shape
-    if offset.shape != (batch_size,):
+    if position_ids is None:
+        if offset is None or offset.shape != (batch_size,):
+            raise ValueError(
+                f"streaming RoPE requires one offset per row, expected ({batch_size},)"
+            )
+        else:
+            position_ids = StreamingPositions.from_offsets(
+                offset, sequence_length, input_lengths
+            ).rope
+    else:
+        pass
+    if position_ids.shape != (batch_size, sequence_length):
         raise ValueError(
-            f"streaming RoPE offset must have shape ({batch_size},), got "
-            f"{tuple(offset.shape)}"
+            f"streaming RoPE positions must have shape ({batch_size}, {sequence_length}), got "
+            f"{tuple(position_ids.shape)}"
         )
     else:
         pass
@@ -728,12 +774,12 @@ def apply_cached_streaming_rope(
     # note (Zhang Yiyang): Use the decoder stage's 30-minute position budget
     # so the RoPE table keeps a fixed address throughout graph replay.
     max_positions = cache.streaming_max_positions
-    if offset.device.type != "cuda":
-        max_offset = int(offset.max().item())
-        if max_offset + sequence_length > max_positions:
+    if position_ids.device.type != "cuda" and position_ids.numel():
+        required_positions = int(position_ids.max().item()) + 1
+        if required_positions > max_positions:
             raise ValueError(
                 "streaming RoPE position exceeds the precomputed table: "
-                f"required={max_offset + sequence_length}, "
+                f"required={required_positions}, "
                 f"capacity={max_positions}"
             )
         else:
@@ -745,10 +791,7 @@ def apply_cached_streaming_rope(
         head_dim=head_dim,
         max_positions=max_positions,
     )
-    position_ids = (
-        offset.view(batch_size, 1)
-        + torch.arange(sequence_length, device=q.device, dtype=torch.long).view(1, -1)
-    ).reshape(-1)
+    position_ids = position_ids.reshape(-1)
     # Note (Zhang Yiyang): Materialize token-major rows for the exact Triton
     # RoPE kernel; the copy is captured once per graph shape.
     q_token_major = q.transpose(1, 2).reshape(-1, num_heads, head_dim).contiguous()
@@ -1117,6 +1160,8 @@ class MossAudioTokenizerAttention(MossAudioTokenizerStreamingModule):
         input_lengths: torch.Tensor | None = None,
         local_flash_plan: LocalCausalFlashPlan | None = None,
         execution_context: StreamingExecutionContext | None = None,
+        streaming_flash: StreamingFlashMetadata | None = None,
+        streaming_positions: StreamingPositions | None = None,
     ) -> torch.Tensor:
         state = self.streaming_state
         if state is not None:
@@ -1136,12 +1181,13 @@ class MossAudioTokenizerAttention(MossAudioTokenizerStreamingModule):
                     query,
                     state,
                     execution_context,
+                    input_lengths,
+                    streaming_flash,
+                    streaming_positions,
                 )
             else:
                 pass
-            # Note (Zhang Yiyang): Keep streaming on SDPA; packed FlashAttention
-            # is reserved for the validated non-streaming path.
-            return self.forward_streaming_sdpa(query, state)
+            return self.forward_streaming_sdpa(query, state, input_lengths)
         else:
             pass
         if execution_context is not None:
@@ -1230,6 +1276,9 @@ class MossAudioTokenizerAttention(MossAudioTokenizerStreamingModule):
         x: torch.Tensor,
         state: AttentionStreamingState,
         execution_context: StreamingExecutionContext,
+        input_lengths: torch.Tensor | None = None,
+        streaming_flash: StreamingFlashMetadata | None = None,
+        streaming_positions: StreamingPositions | None = None,
     ) -> torch.Tensor:
         """Gather compact rows and write their chronological KV state in place.
 
@@ -1249,7 +1298,6 @@ class MossAudioTokenizerAttention(MossAudioTokenizerStreamingModule):
             x.device,
             self.get_backend_dtype(x),
         )
-        old_offsets = state.offset.index_select(0, slots)
         if (
             self.context is not None
             and cached_keys.shape[2] == self.context
@@ -1262,21 +1310,109 @@ class MossAudioTokenizerAttention(MossAudioTokenizerStreamingModule):
                 valid_rows,
             )
         ):
-            q, current_k, current_v, query_positions = self.project_streaming_qkv(
-                x, old_offsets
-            )
-            all_k, all_v, key_positions = gather_streaming_kv(
-                cached_keys,
-                cached_values,
-                cached_positions,
-                current_k,
-                current_v,
-                query_positions,
-                slots,
-            )
-            output = self.streaming_attention(
-                q, all_k, all_v, query_positions, key_positions
-            )
+            if self.uses_direct_slot_attention(x.device, cached_keys.dtype):
+                if streaming_positions is None:
+                    streaming_positions = StreamingPositions.from_offsets(
+                        state.offset.index_select(0, slots), x.shape[1], input_lengths
+                    )
+                else:
+                    pass
+                q, current_k, current_v, positions = self.project_streaming_qkv(
+                    x, streaming_positions
+                )
+                lengths = (
+                    input_lengths.contiguous() if input_lengths is not None else None
+                )
+                direct = direct_slot_attention(
+                    q,
+                    cached_keys,
+                    cached_values,
+                    cached_positions,
+                    current_k,
+                    current_v,
+                    positions,
+                    slots,
+                    # note (Zhang Yiyang): FA3 attends over the full causal chunk. Its padded queries see padded keys, but only the valid prefix is committed.
+                    None if _is_fa3_supported() else lengths,
+                )
+                if direct is not None:
+                    output = self.out_proj(direct)
+                    commit_current_slot_keys(
+                        cached_keys,
+                        cached_values,
+                        cached_positions,
+                        state.offset,
+                        current_k,
+                        current_v,
+                        positions,
+                        slots,
+                        valid_rows,
+                        lengths,
+                    )
+                    return output
+                else:
+                    pass
+            else:
+                pass
+            if self.rope is not None and cached_keys.dtype in (
+                torch.float16,
+                torch.bfloat16,
+            ):
+                q, current_k, current_v = self.project_qkv(x)
+                cos_sin_cache = self.packed_rope_cache.get_cos_sin_cache(
+                    device=x.device,
+                    head_dim=self.head_dim,
+                    max_positions=self.packed_rope_cache.streaming_max_positions,
+                )
+                q, all_k, all_v, query_positions, key_positions, attention_mask = (
+                    prepare_streaming_attention(
+                        q,
+                        current_k,
+                        current_v,
+                        cached_keys,
+                        cached_values,
+                        cached_positions,
+                        state.offset,
+                        slots,
+                        cos_sin_cache,
+                        input_lengths,
+                    )
+                )
+                output = self.streaming_attention(
+                    q,
+                    all_k,
+                    all_v,
+                    query_positions,
+                    key_positions,
+                    attention_mask,
+                    streaming_flash,
+                )
+            else:
+                old_offsets = state.offset.index_select(0, slots)
+                q, current_k, current_v, query_positions = self.project_streaming_qkv(
+                    x,
+                    StreamingPositions.from_offsets(
+                        old_offsets, x.shape[1], input_lengths
+                    ),
+                )
+                all_k, all_v, key_positions = gather_streaming_kv(
+                    cached_keys,
+                    cached_values,
+                    cached_positions,
+                    current_k,
+                    current_v,
+                    query_positions,
+                    slots,
+                    input_lengths,
+                )
+                output = self.streaming_attention(
+                    q,
+                    all_k,
+                    all_v,
+                    query_positions,
+                    key_positions,
+                    streaming_flash=streaming_flash,
+                )
             output = self.out_proj(output)
             commit_streaming_kv_(
                 cached_keys,
@@ -1288,11 +1424,13 @@ class MossAudioTokenizerAttention(MossAudioTokenizerStreamingModule):
                 key_positions,
                 slots,
                 valid_rows,
+                input_lengths,
             )
-            return output.masked_fill(~valid_rows.view(-1, 1, 1), 0)
+            return output
         else:
             pass
 
+        old_offsets = state.offset.index_select(0, slots)
         old_row_keys = cached_keys.index_select(0, slots)
         old_row_values = cached_values.index_select(0, slots)
         old_row_positions = cached_positions.index_select(0, slots)
@@ -1309,7 +1447,7 @@ class MossAudioTokenizerAttention(MossAudioTokenizerStreamingModule):
             row_state.exec_mask.fill_(True)
         else:
             pass
-        output = self.forward_streaming_sdpa(x, row_state)
+        output = self.forward_streaming_sdpa(x, row_state, input_lengths)
 
         # note (Zhang Yiyang): Finite-context SDPA preserves inactive rows and
         # offsets. Unbounded attention advances every execution row while its
@@ -1370,7 +1508,7 @@ class MossAudioTokenizerAttention(MossAudioTokenizerStreamingModule):
         state.cached_keys.index_copy_(0, slots, next_row_keys)
         state.cached_values.index_copy_(0, slots, next_row_values)
         state.cached_positions.index_copy_(0, slots, next_row_positions)
-        return output.masked_fill(~valid_rows.view(-1, 1, 1), 0)
+        return output
 
     def ensure_streaming_cache(
         self,
@@ -1391,12 +1529,23 @@ class MossAudioTokenizerAttention(MossAudioTokenizerStreamingModule):
                 dtype=dtype,
             )
             state.cached_values = torch.zeros_like(state.cached_keys)
-            state.cached_positions = torch.full(
-                (batch_size, cache_length),
-                -1,
-                device=device,
-                dtype=torch.long,
-            )
+            if state.cached_positions is None:
+                state.cached_positions = torch.full(
+                    (batch_size, cache_length),
+                    -1,
+                    device=device,
+                    dtype=torch.long,
+                )
+            else:
+                if (
+                    state.cached_positions.shape != (batch_size, cache_length)
+                    or state.cached_positions.device != device
+                ):
+                    raise ValueError(
+                        "preallocated streaming positions must match the cache shape and device"
+                    )
+                else:
+                    pass
         else:
             if state.cached_keys.device != device or state.cached_keys.dtype != dtype:
                 state.cached_keys = state.cached_keys.to(device=device, dtype=dtype)
@@ -1442,6 +1591,7 @@ class MossAudioTokenizerAttention(MossAudioTokenizerStreamingModule):
         all_k: torch.Tensor,
         all_v: torch.Tensor,
         key_positions: torch.Tensor,
+        input_lengths: torch.Tensor | None = None,
     ) -> None:
         exec_mask = state.exec_mask.view(-1, 1, 1, 1)
         position_exec_mask = state.exec_mask.view(-1, 1)
@@ -1458,38 +1608,61 @@ class MossAudioTokenizerAttention(MossAudioTokenizerStreamingModule):
             return
         else:
             pass
-        new_cached_k = all_k[:, :, -self.context :, :].contiguous()
-        new_cached_v = all_v[:, :, -self.context :, :].contiguous()
-        new_cached_pos = key_positions[:, -self.context :].contiguous()
+        if input_lengths is None:
+            new_cached_k = all_k[:, :, -self.context :, :].contiguous()
+            new_cached_v = all_v[:, :, -self.context :, :].contiguous()
+            new_cached_pos = key_positions[:, -self.context :].contiguous()
+        else:
+            indices = (
+                input_lengths[:, None]
+                + torch.arange(self.context, device=all_k.device)[None, :]
+            )
+            vector_indices = indices[:, None, :, None].expand(
+                -1, self.num_heads, -1, self.head_dim
+            )
+            new_cached_k = all_k.gather(2, vector_indices)
+            new_cached_v = all_v.gather(2, vector_indices)
+            new_cached_pos = key_positions.gather(1, indices)
         state.cached_keys = torch.where(exec_mask, new_cached_k, cached_k)
         state.cached_values = torch.where(exec_mask, new_cached_v, cached_v)
-        state.cached_positions = torch.where(
-            position_exec_mask,
-            new_cached_pos,
-            cached_pos,
+        torch.where(position_exec_mask, new_cached_pos, cached_pos, out=cached_pos)
+
+    def uses_direct_slot_attention(
+        self, device: torch.device, dtype: torch.dtype
+    ) -> bool:
+        return (
+            not torch.is_grad_enabled()
+            and self.causal
+            and self.context is not None
+            and 0 < self.context <= MAX_SLOT_CONTEXT
+            and self.head_dim == 64
+            and dtype == torch.bfloat16
+            and self.attention_backend != SDPA_ATTENTION_BACKEND
+            and supports_direct_slot_attention(device)
         )
 
     def project_streaming_qkv(
         self,
         x: torch.Tensor,
-        offsets: torch.Tensor,
+        positions: StreamingPositions,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         q, current_k, current_v = self.project_qkv(x)
         if self.rope is not None:
             q, current_k = apply_cached_streaming_rope(
-                q, current_k, offsets, cache=self.packed_rope_cache
+                q,
+                current_k,
+                position_ids=positions.rope,
+                cache=self.packed_rope_cache,
             )
         else:
             pass
-        query_positions = offsets.view(-1, 1) + torch.arange(
-            x.shape[1], device=x.device, dtype=torch.long
-        ).view(1, -1)
-        return q, current_k, current_v, query_positions
+        return q, current_k, current_v, positions.query
 
     def streaming_qkv(
         self,
         x: torch.Tensor,
         state: AttentionStreamingState,
+        input_lengths: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -1501,7 +1674,7 @@ class MossAudioTokenizerAttention(MossAudioTokenizerStreamingModule):
         torch.Tensor,
     ]:
         q, current_k, current_v, query_positions = self.project_streaming_qkv(
-            x, state.offset
+            x, StreamingPositions.from_offsets(state.offset, x.shape[1], input_lengths)
         )
         cached_k, cached_v, cached_pos = self.ensure_streaming_cache(
             state,
@@ -1509,13 +1682,21 @@ class MossAudioTokenizerAttention(MossAudioTokenizerStreamingModule):
             current_k.device,
             current_k.dtype,
         )
+        if input_lengths is None:
+            current_positions = query_positions
+        else:
+            current_positions = query_positions.masked_fill(
+                torch.arange(x.shape[1], device=x.device)[None, :]
+                >= input_lengths[:, None],
+                -1,
+            )
         all_k, all_v, key_positions = self.build_streaming_kv(
             cached_k,
             cached_v,
             cached_pos,
             current_k,
             current_v,
-            query_positions,
+            current_positions,
         )
         return (
             q,
@@ -1540,6 +1721,7 @@ class MossAudioTokenizerAttention(MossAudioTokenizerStreamingModule):
         all_k: torch.Tensor,
         all_v: torch.Tensor,
         key_positions: torch.Tensor,
+        input_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         self.update_streaming_cache(
             state,
@@ -1549,11 +1731,13 @@ class MossAudioTokenizerAttention(MossAudioTokenizerStreamingModule):
             all_k,
             all_v,
             key_positions,
+            input_lengths,
         )
         state.offset.copy_(
             torch.where(
                 state.exec_mask,
-                state.offset + chunk_length,
+                state.offset
+                + (chunk_length if input_lengths is None else input_lengths),
                 state.offset,
             )
         )
@@ -1563,6 +1747,7 @@ class MossAudioTokenizerAttention(MossAudioTokenizerStreamingModule):
         self,
         x: torch.Tensor,
         state: AttentionStreamingState,
+        input_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         chunk_length = x.shape[1]
         if chunk_length == 0:
@@ -1578,7 +1763,7 @@ class MossAudioTokenizerAttention(MossAudioTokenizerStreamingModule):
             cached_k,
             cached_v,
             cached_pos,
-        ) = self.streaming_qkv(x, state)
+        ) = self.streaming_qkv(x, state, input_lengths)
         output = self.streaming_attention(
             q, all_k, all_v, query_positions, key_positions
         )
@@ -1592,7 +1777,55 @@ class MossAudioTokenizerAttention(MossAudioTokenizerStreamingModule):
             all_k=all_k,
             all_v=all_v,
             key_positions=key_positions,
+            input_lengths=input_lengths,
         )
+
+    def prepare_streaming_flash(
+        self,
+        x: torch.Tensor,
+        execution_context: StreamingExecutionContext,
+    ) -> StreamingFlashMetadata | None:
+        state = self.streaming_state
+        dtype = self.get_backend_dtype(x)
+        if (
+            self.context is None
+            or self.head_dim != 64
+            or self.attention_backend == SDPA_ATTENTION_BACKEND
+            or x.device.type != "cuda"
+            or dtype not in (torch.float16, torch.bfloat16)
+            or x.shape[1] == 0
+            or not isinstance(state, AttentionStreamingState)
+            or not _is_fa3_supported()
+        ):
+            return None
+        else:
+            offsets = state.offset.index_select(0, execution_context.state_slot_ids)
+            left_padding = (self.context - offsets).clamp_min(0).to(torch.int32)
+            cache_seqlens = torch.full(
+                (x.shape[0],),
+                self.context + x.shape[1],
+                dtype=torch.int32,
+                device=x.device,
+            )
+            scheduler = get_scheduler_metadata(
+                batch_size=x.shape[0],
+                max_seqlen_q=x.shape[1],
+                max_seqlen_k=self.context + x.shape[1],
+                num_heads=self.num_heads,
+                num_heads_k=self.num_heads,
+                headdim=self.head_dim,
+                cache_seqlens=cache_seqlens,
+                qkv_dtype=dtype,
+                leftpad_k=left_padding,
+                causal=True,
+                window_size=(self.context - 1, 0),
+                num_splits=1,
+            )
+            return StreamingFlashMetadata(
+                cache_seqlens=cache_seqlens,
+                left_padding=left_padding,
+                scheduler=scheduler,
+            )
 
     def streaming_attention(
         self,
@@ -1601,11 +1834,49 @@ class MossAudioTokenizerAttention(MossAudioTokenizerStreamingModule):
         all_v: torch.Tensor,
         query_positions: torch.Tensor,
         key_positions: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        streaming_flash: StreamingFlashMetadata | None = None,
     ) -> torch.Tensor:
-        delta = query_positions[:, :, None] - key_positions[:, None, :]
-        attention_mask = (key_positions[:, None, :] >= 0) & (delta >= 0)
-        if self.context is not None:
-            attention_mask &= delta < self.context
+        if (
+            self.context is not None
+            and self.head_dim == 64
+            and self.attention_backend != SDPA_ATTENTION_BACKEND
+            and q.device.type == "cuda"
+            and q.dtype in (torch.float16, torch.bfloat16)
+            and all_k.shape[2] == self.context + q.shape[2]
+            and _is_fa3_supported()
+        ):
+            if streaming_flash is None:
+                cache_seqlens = all_k.shape[2]
+                left_padding = (
+                    (self.context - query_positions[:, 0]).clamp_min(0).to(torch.int32)
+                )
+                scheduler_metadata = None
+            else:
+                cache_seqlens = streaming_flash.cache_seqlens
+                left_padding = streaming_flash.left_padding
+                scheduler_metadata = streaming_flash.scheduler
+            output = flash_attn_with_kvcache(
+                q.transpose(1, 2),
+                all_k.transpose(1, 2),
+                all_v.transpose(1, 2),
+                cache_seqlens=cache_seqlens,
+                cache_leftpad=left_padding,
+                causal=True,
+                window_size=(self.context - 1, 0),
+                num_splits=1,
+                scheduler_metadata=scheduler_metadata,
+            )
+            return output.reshape(q.shape[0], q.shape[2], self.embed_dim)
+        else:
+            pass
+        if attention_mask is None:
+            delta = query_positions[:, :, None] - key_positions[:, None, :]
+            attention_mask = (key_positions[:, None, :] >= 0) & (delta >= 0)
+            if self.context is not None:
+                attention_mask &= delta < self.context
+            else:
+                pass
         else:
             pass
         output = F.scaled_dot_product_attention(

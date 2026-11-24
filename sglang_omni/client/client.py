@@ -500,7 +500,7 @@ class Client:
             axis = -1 if arrays[0].ndim > 1 else 0
             audio_data = np.concatenate(arrays, axis=axis)
 
-        audio_data = normalize_audio_channels(to_numpy(audio_data))
+        audio_data = normalize_audio_channels(audio_data)
         encode_kwargs: EncodeAudioOptions = {
             "response_format": response_format,
             "output_sample_rate": output_sample_rate,

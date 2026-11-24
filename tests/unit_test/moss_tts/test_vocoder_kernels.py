@@ -10,6 +10,7 @@ import torch
 
 from sglang_omni.models.moss_tts import attention as attention_impl
 from sglang_omni.models.moss_tts import vocoder_kernels as kernels
+from sglang_omni.models.moss_tts.audio_tokenizer import RotaryEmbedding
 
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
@@ -275,18 +276,20 @@ def test_indexed_attention_fusion_and_fallback_match_torch(
 @pytest.mark.accelerator
 @requires_cuda
 @torch.no_grad()
-def test_indexed_attention_commits_only_after_output_projection(monkeypatch):
+@pytest.mark.parametrize("direct", [False, True])
+def test_indexed_attention_commits_only_after_output_projection(monkeypatch, direct):
+    width, heads, context = (1280, 20, 125) if direct else (48, 3, 17)
     model = attention_impl.MossAudioTokenizerAttention(
         in_proj=torch.nn.Linear(
-            48, 144, bias=False, device="cuda", dtype=torch.bfloat16
+            width, width * 3, bias=False, device="cuda", dtype=torch.bfloat16
         ),
         out_proj=torch.nn.Linear(
-            48, 48, bias=False, device="cuda", dtype=torch.bfloat16
+            width, width, bias=False, device="cuda", dtype=torch.bfloat16
         ),
-        embed_dim=48,
-        num_heads=3,
+        embed_dim=width,
+        num_heads=heads,
         causal=True,
-        context=17,
+        context=context,
         rope=None,
     )
 
@@ -301,7 +304,7 @@ def test_indexed_attention_commits_only_after_output_projection(monkeypatch):
         before = {name: getattr(state, name).clone() for name in names}
         with pytest.raises(RuntimeError, match="projection failed"):
             model(
-                torch.randn(2, 5, 48, device="cuda", dtype=torch.bfloat16),
+                torch.randn(2, 5, width, device="cuda", dtype=torch.bfloat16),
                 execution_context=attention_impl.StreamingExecutionContext(
                     torch.tensor([2, 0], device="cuda"),
                     torch.tensor([True, False], device="cuda"),
@@ -324,3 +327,217 @@ def test_streaming_kv_fullgraph_tracks_cache_mutations():
             assert_bytes_equal(got, want)
         for got, want in zip(inputs[:4], expected_state):
             assert_bytes_equal(got, want)
+
+
+@pytest.mark.accelerator
+@requires_cuda
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("frames", [1, 5, 21])
+@pytest.mark.parametrize("capture", [False, True])
+@torch.no_grad()
+@pytest.mark.parametrize("ragged", [False, True])
+def test_streaming_rope_slot_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+    dtype: torch.dtype,
+    frames: int,
+    capture: bool,
+    ragged: bool,
+) -> None:
+    torch.manual_seed(92)
+    model = attention_impl.MossAudioTokenizerAttention(
+        in_proj=torch.nn.Linear(128, 384, bias=False, dtype=dtype, device="cuda"),
+        out_proj=torch.nn.Linear(128, 128, bias=False, dtype=dtype, device="cuda"),
+        embed_dim=128,
+        num_heads=2,
+        causal=True,
+        context=17,
+        rope=RotaryEmbedding(10000.0),
+        packed_rope_cache=attention_impl.MossPackedRopeCache(
+            max_period=10000.0, streaming_max_positions=512
+        ),
+    ).eval()
+    reference = copy.deepcopy(model)
+    chunk = torch.randn(3, frames, 128, dtype=dtype, device="cuda")
+    slots = torch.tensor([5, 1, 3], device="cuda")
+    valid = torch.tensor([True, False, True], device="cuda")
+    lengths = torch.where(valid, frames, 0) if ragged else None
+    execution = attention_impl.StreamingExecutionContext(slots, valid)
+    all_slots = torch.arange(7, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with model.streaming(7), reference.streaming(7):
+        model(chunk, execution_context=execution, input_lengths=lengths)
+        reference(chunk, execution_context=execution, input_lengths=lengths)
+        if capture:
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                for _ in range(3):
+                    model(chunk, execution_context=execution, input_lengths=lengths)
+            torch.cuda.current_stream().wait_stream(stream)
+            with torch.cuda.graph(graph):
+                captured_output = model(
+                    chunk, execution_context=execution, input_lengths=lengths
+                )
+        for stage in (model, reference):
+            stage.streaming_state.reset_slots(all_slots)
+        for step in range(7):
+            chunk.normal_()
+            slots.copy_(torch.tensor([5, 1, 3], device="cuda").roll(step))
+            valid.copy_(torch.tensor([True, step % 2 == 0, False], device="cuda"))
+            if ragged:
+                lengths.copy_(
+                    torch.where(
+                        valid, (torch.arange(3, device="cuda") + step) % frames + 1, 0
+                    )
+                )
+            if step == 3:
+                for stage in (model, reference):
+                    stage.streaming_state.reset_slots(torch.tensor([3], device="cuda"))
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    attention_impl, "can_fuse_streaming_kv", lambda *values: False
+                )
+                expected = reference(
+                    chunk, execution_context=execution, input_lengths=lengths
+                )
+            if capture:
+                graph.replay()
+                actual = captured_output
+            else:
+                actual = model(
+                    chunk, execution_context=execution, input_lengths=lengths
+                )
+            assert torch.equal(
+                actual.contiguous().view(torch.uint8),
+                expected.contiguous().view(torch.uint8),
+            ), (frames, dtype, capture, step)
+        if ragged:
+            # note (Zhang Yiyang): Reset caches retain ignored bytes, so initialize equal history before making it valid.
+            boundary_keys = torch.randn_like(model.streaming_state.cached_keys)
+            boundary_values = torch.randn_like(model.streaming_state.cached_values)
+            for stage in (model, reference):
+                stage.streaming_state.cached_keys.copy_(boundary_keys)
+                stage.streaming_state.cached_values.copy_(boundary_values)
+                stage.streaming_state.offset.fill_(511)
+                stage.streaming_state.cached_positions.copy_(
+                    torch.arange(494, 511, device="cuda")[None, :]
+                )
+            lengths.copy_(torch.tensor([1, 0, 1], device="cuda"))
+            valid.copy_(lengths > 0)
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    attention_impl, "can_fuse_streaming_kv", lambda *values: False
+                )
+                expected = reference(
+                    chunk, execution_context=execution, input_lengths=lengths
+                )
+            if capture:
+                graph.replay()
+                actual = captured_output
+            else:
+                actual = model(
+                    chunk, execution_context=execution, input_lengths=lengths
+                )
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            torch.testing.assert_close(
+                model.streaming_state.offset[slots],
+                torch.tensor([512, 511, 512], device="cuda"),
+                rtol=0,
+                atol=0,
+            )
+
+
+@pytest.mark.accelerator
+@requires_cuda
+@pytest.mark.parametrize("channels", [768, 1280])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("has_residual", [False, True])
+@torch.no_grad()
+def test_streaming_layer_norm_preserves_residual_precision(
+    channels: int,
+    dtype: torch.dtype,
+    output_dtype: torch.dtype,
+    has_residual: bool,
+) -> None:
+    torch.manual_seed(57)
+    values = torch.randn(17, channels, device="cuda", dtype=dtype)
+    weight = torch.randn(channels, device="cuda", dtype=torch.bfloat16)
+    bias = torch.randn_like(weight)
+    residual = torch.randn_like(values, dtype=torch.float32) if has_residual else None
+    scale = torch.randn_like(weight) if has_residual else None
+    summed = values.float() if residual is None else residual + scale * values
+    expected = torch.nn.functional.layer_norm(
+        summed, (channels,), weight.float(), bias.float(), 1e-5
+    )
+    actual, actual_residual = kernels.streaming_layer_norm(
+        values, weight, bias, 1e-5, output_dtype, residual=residual, scale=scale
+    )
+    assert actual.dtype is output_dtype
+    if output_dtype is torch.float32:
+        torch.testing.assert_close(actual, expected, rtol=3e-5, atol=3e-5)
+    else:
+        torch.testing.assert_close(actual.float(), expected, rtol=0.004, atol=1e-5)
+    if has_residual:
+        assert_bytes_equal(actual_residual, summed)
+    else:
+        assert actual_residual is None
+
+
+@requires_cuda
+def test_direct_attention_resolves_unindexed_cuda_before_caching(monkeypatch):
+    from sglang_omni.models.moss_tts import slot_attention
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(slot_attention, "is_hopper_device", lambda index: index == 1)
+    for index in (0, 1, 0):
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: index)
+        assert slot_attention.supports_direct_slot_attention(torch.device("cuda")) == (
+            index == 1
+        )
+
+
+@pytest.mark.accelerator
+@requires_cuda
+@torch.no_grad()
+@pytest.mark.parametrize(
+    "heads,context,frames", [(20, 125, 4), (3, 17, 25), (2, 128, 32)]
+)
+def test_direct_slot_attention_with_partial_rows(heads, context, frames):
+    from sglang_omni.models.moss_tts.slot_attention import (
+        commit_current_slot_keys,
+        direct_slot_attention,
+    )
+
+    device = torch.device("cuda", torch.cuda.device_count() - 1)
+    ck, cv, cp, offsets, slots, valid, k, v, qp = make_inputs(
+        3, heads, context, frames, 64, torch.bfloat16, device=device
+    )
+    cp[:, : context // 2] = -1
+    lengths = torch.tensor([frames, 0, frames - 2], device=device)
+    q = torch.randn_like(k)
+    all_k, all_v = torch.cat([ck[slots], k], dim=2), torch.cat([cv[slots], v], dim=2)
+    current_pos = qp.masked_fill(
+        torch.arange(frames, device=device)[None] >= lengths[:, None], -1
+    )
+    positions = torch.cat([cp[slots], current_pos], dim=1)
+    delta = qp[:, :, None] - positions[:, None]
+    mask = ((positions[:, None] >= 0) & (delta >= 0) & (delta < context))[:, None]
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        q, all_k, all_v, attn_mask=mask
+    )
+    out = direct_slot_attention(q, ck, cv, cp, k, v, qp, slots, lengths)
+    torch.testing.assert_close(
+        out, expected.transpose(1, 2).reshape(3, frames, -1), atol=0.02, rtol=0.02
+    )
+    state = [t.clone() for t in (ck, cv, cp, offsets)]
+    for i, slot in enumerate(slots):
+        if valid[i]:
+            length = int(lengths[i])
+            state[0][slot] = all_k[i, :, length : length + context]
+            state[1][slot] = all_v[i, :, length : length + context]
+            state[2][slot] = positions[i, length : length + context]
+            state[3][slot] += length
+    commit_current_slot_keys(ck, cv, cp, offsets, k, v, qp, slots, valid, lengths)
+    for actual, expected in zip((ck, cv, cp, offsets), state):
+        assert torch.equal(actual, expected)

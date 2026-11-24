@@ -6,14 +6,21 @@ from __future__ import annotations
 import ast
 import inspect
 import textwrap
+from typing import Literal
 
 import pytest
 import torch
 
+from sglang_omni.models.moss_tts.attention import (
+    MossAudioTokenizerStreamingModule,
+    StreamingExecutionContext,
+)
+from sglang_omni.models.moss_tts.audio_tokenizer import MossAudioTokenizerVocoderDecoder
+from sglang_omni.models.moss_tts.codec_session import CodecStreamSession
+
 pytestmark = pytest.mark.accelerator
 
 CODEC_MODEL_ID = "OpenMOSS-Team/MOSS-Audio-Tokenizer-v2"
-N_VQ = 12  # MOSS-TTS-Local v1.5 uses the first 12 RVQ codebooks
 STREAM_SLOTS = 8
 # T values the gate exercises (chunk sizes); warmup captures these + remainders.
 CHUNK_TS = [1, 5, 25, 100]
@@ -37,13 +44,12 @@ def codebook_size(codec) -> int:
     return v if isinstance(v, int) and v > 0 else 1024
 
 
-@pytest.fixture(scope="module")
-def session_bundle():
+@pytest.fixture(scope="module", params=[12, 24])
+def session_bundle(request: pytest.FixtureRequest):
     from huggingface_hub import snapshot_download
     from huggingface_hub.errors import LocalEntryNotFoundError
 
     from sglang_omni.models.moss_tts.audio_tokenizer import load_moss_audio_vocoder
-    from sglang_omni.models.moss_tts.codec_session import CodecStreamSession
 
     try:
         model_path = snapshot_download(CODEC_MODEL_ID, local_files_only=True)
@@ -57,7 +63,7 @@ def session_bundle():
         decoder_dtype=torch.float32,
         compute_dtype=torch.bfloat16,
     ).model
-    n_vq = N_VQ
+    n_vq = request.param
     vocab = codebook_size(codec)
     session = CodecStreamSession(
         codec,
@@ -121,16 +127,12 @@ def decode_chunks(session, slot_seqs, chunk_t, *, require_graph=False):
 
 
 @pytest.mark.skipif(not HAS_CUDA, reason="needs CUDA + real codec")
-def test_indexed_streaming_matches_sequential_precision_and_cache_order(session_bundle):
-    from sglang_omni.models.moss_tts.attention import MossAudioTokenizerStreamingModule
-    from sglang_omni.models.moss_tts.audio_tokenizer import (
-        MossAudioTokenizerVocoderDecoder,
-    )
-
+def test_indexed_streaming_matches_contiguous_state_precision_and_cache_order(
+    session_bundle,
+):
     session, n_vq, vocab, _ = session_bundle
     codec = session.codec
-    # note (Zhang Yiyang): Compare indexed and sequential state at the same
-    # batch width; independent attention math is tested in test_audio_tokenizer.
+    # note (Zhang Yiyang): Isolate slot layout from attention backend differences.
     reference = MossAudioTokenizerStreamingModule()
     reference.decoder = MossAudioTokenizerVocoderDecoder(source_decoder=codec.decoder)
     batch_size = 4
@@ -140,12 +142,17 @@ def test_indexed_streaming_matches_sequential_precision_and_cache_order(session_
     with reference.streaming(batch_size), torch.no_grad():
         mask = torch.arange(batch_size, device="cuda") < len(active_slots)
         reference.set_streaming_exec_mask(mask)
+        execution_context = StreamingExecutionContext(
+            state_slot_ids=torch.arange(batch_size, device="cuda"), valid_rows=mask
+        )
         for length in [5, 25, 7]:
             codes = torch.randint(0, vocab, (n_vq, batch_size, length), device="cuda")
             codes[:, len(active_slots) :] = 0
             hidden = codec.quantizer.decode_codes(codes).float()
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                expected, lengths = reference.decoder(hidden, mask.long() * length)
+                expected, lengths = reference.decoder(
+                    hidden, mask.long() * length, execution_context=execution_context
+                )
             expected, lengths = codec.restore_channels_from_codec(expected, lengths)
             actual = step(
                 session,
@@ -210,11 +217,18 @@ def test_streaming_pcm_bit_identical(session_bundle, chunk_t, n_active, total):
 
 
 @pytest.mark.skipif(not HAS_CUDA, reason="needs CUDA + real codec")
-def test_graph_tracks_eager_with_changing_batches_and_slot_reuse(session_bundle):
+@pytest.mark.parametrize("codes_device", ["cpu", "cuda"])
+def test_graph_tracks_eager_with_changing_batches_and_slot_reuse(
+    session_bundle: tuple[CodecStreamSession, int, int, set[int]],
+    codes_device: Literal["cpu", "cuda"],
+) -> None:
     session, n_vq, vocab, _ = session_bundle
     torch.manual_seed(123)
     trace = [
-        {name: torch.randint(0, vocab, (n_vq, length), device="cuda") for name in names}
+        {
+            name: torch.randint(0, vocab, (n_vq, length), device=codes_device)
+            for name in names
+        }
         for names, length in [
             (("a",), 5),
             (("c", "a", "b"), 25),

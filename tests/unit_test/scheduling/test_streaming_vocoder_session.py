@@ -101,6 +101,27 @@ def test_a_session_unit_streams_timed_audio_then_its_progress():
     assert out[-1][1] == "result"
 
 
+def test_session_pcm16_stereo_is_normalized_mono_at_the_port_rate():
+    vocoder = FakeStreamingVocoder()
+    vocoder.handle_new_request_batch(
+        [IncomingMessage("u1", "new_request", text_unit("u1", "hello", 3))]
+    )
+    stereo = torch.tensor(
+        [[-32768, 16384, 8192], [-32768, 0, -8192]], dtype=torch.int16
+    )
+    mono = torch.tensor([16384], dtype=torch.int16)
+    first, second = [
+        TimedChunk.from_dict(vocoder.stream_chunk_message("u1", audio).data)
+        for audio in (stereo, mono)
+    ]
+    assert first.format == second.format == PCM_F32
+    np.testing.assert_array_equal(
+        np.frombuffer(first.payload, dtype="<f4"), [-1, 0.25, 0]
+    )
+    np.testing.assert_array_equal(np.frombuffer(second.payload, dtype="<f4"), [0.5])
+    assert first.duration_ms == second.t_start_ms == 3 * 1000 / SAMPLE_RATE
+
+
 def test_an_appended_control_waits_for_the_units_before_it():
     vocoder = FakeStreamingVocoder()
     vocoder.handle_new_request_batch(

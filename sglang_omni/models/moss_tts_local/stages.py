@@ -382,6 +382,7 @@ def create_vocoder_executor(
     vocoder_cuda_graph: bool | None = None,
     vocoder_cuda_graph_frames: list[int] | None = None,
     vocoder_cuda_graph_min_free_gb: float = 3.0,
+    stream_output_pcm16: bool = True,
 ) -> MossTTSLocalStreamingVocoderScheduler:
     from sglang_omni.utils.device import resolve_concrete_device
 
@@ -423,6 +424,7 @@ def create_vocoder_executor(
         vocoder_cuda_graph=vocoder_cuda_graph,
         vocoder_cuda_graph_frames=vocoder_cuda_graph_frames,
         vocoder_cuda_graph_min_free_gb=vocoder_cuda_graph_min_free_gb,
+        stream_output_pcm16=stream_output_pcm16,
     )
     # Capture graphs in the factory: it runs before the process is marked ready, so serving never
     # races a half-captured graph. Same-process guarantee (each colocate/split stage warms its own).

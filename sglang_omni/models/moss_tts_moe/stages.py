@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from functools import partial
+from pathlib import Path
 
 import torch
 from transformers import AutoConfig, AutoTokenizer
@@ -22,6 +23,7 @@ from sglang_omni.models.moss_tts_local.streaming_vocoder import (
     MossTTSLocalStreamingVocoderScheduler,
 )
 from sglang_omni.models.moss_tts_moe.engine_builder import MossTTSMoEEngineBuilder
+from sglang_omni.models.moss_tts_moe.gpu_codes_vocoder import GpuCodesVocoder
 from sglang_omni.models.moss_tts_moe.request_builders import preprocess_prism_payload
 from sglang_omni.scheduling.omni_scheduler import OmniScheduler
 from sglang_omni.scheduling.simple_scheduler import SimpleScheduler
@@ -89,9 +91,22 @@ def create_sglang_tts_engine_executor(
         dict[str, str | int | float | bool | list[int]] | None
     ) = None,
     total_gpu_memory_fraction: float | None = None,
+    gpu_codes_handoff: bool = False,
+    ipc_directory: str | None = None,
+    initial_chunk_frames: int = 4,
+    refill_chunk_frames: int | None = 10,
+    stream_chunk_frames: int = 25,
 ) -> OmniScheduler:
     return MossTTSMoEEngineBuilder(
-        total_gpu_memory_fraction=total_gpu_memory_fraction
+        total_gpu_memory_fraction=total_gpu_memory_fraction,
+        gpu_codes_root=(
+            Path(ipc_directory) / "moss-tts-moe-codes"
+            if gpu_codes_handoff and ipc_directory is not None
+            else None
+        ),
+        initial_chunk_frames=initial_chunk_frames,
+        refill_chunk_frames=refill_chunk_frames,
+        stream_chunk_frames=stream_chunk_frames,
     ).build(
         model_path,
         device=device,
@@ -110,10 +125,13 @@ def create_vocoder_executor(
     stream_slots: int = 16,
     stream_chunk_frames: int = 25,
     initial_chunk_frames: int = 4,
+    refill_chunk_frames: int | None = 10,
     max_batch_size: int = 8,
     vocoder_cuda_graph: bool | None = None,
     vocoder_cuda_graph_frames: list[int] | None = None,
     vocoder_cuda_graph_min_free_gb: float = 3.0,
+    gpu_codes_handoff: bool = False,
+    ipc_directory: str | None = None,
 ) -> MossTTSLocalStreamingVocoderScheduler:
     vocoder_cuda_graph = resolve_vocoder_cuda_graph(vocoder_cuda_graph)
     device = str(resolve_concrete_device(device, gpu_id))
@@ -125,7 +143,19 @@ def create_vocoder_executor(
         compute_dtype=torch.bfloat16,
         attention_backend="auto",
     )
-    scheduler = MossTTSLocalStreamingVocoderScheduler(
+    codes_root = (
+        Path(ipc_directory) / "moss-tts-moe-codes"
+        if gpu_codes_handoff
+        and ipc_directory is not None
+        and torch.device(device).type == "cuda"
+        else None
+    )
+    scheduler_class = (
+        GpuCodesVocoder
+        if codes_root is not None
+        else MossTTSLocalStreamingVocoderScheduler
+    )
+    scheduler = scheduler_class(
         vocoder.model,
         n_vq=config.n_vq,
         sample_rate=vocoder.sample_rate,
@@ -133,6 +163,8 @@ def create_vocoder_executor(
         stream_slots=stream_slots,
         stream_chunk_frames=stream_chunk_frames,
         initial_chunk_frames=initial_chunk_frames,
+        refill_chunk_frames=refill_chunk_frames,
+        stream_output_pcm16=True,
         max_batch_size=max_batch_size,
         vocoder_cuda_graph=vocoder_cuda_graph,
         vocoder_cuda_graph_frames=(
@@ -143,4 +175,9 @@ def create_vocoder_executor(
         vocoder_cuda_graph_min_free_gb=vocoder_cuda_graph_min_free_gb,
     )
     scheduler.warmup_now()
+    if isinstance(scheduler, GpuCodesVocoder):
+        assert codes_root is not None
+        scheduler.setup_gpu_handoff(codes_root)
+    else:
+        pass
     return scheduler

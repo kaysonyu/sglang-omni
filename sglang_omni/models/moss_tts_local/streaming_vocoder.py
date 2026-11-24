@@ -69,6 +69,7 @@ class MossTTSLocalStreamingVocoderScheduler(
         stream_chunk_frames: int = 25,
         attention_backend: str = AUTO_ATTENTION_BACKEND,
         initial_chunk_frames: int = 5,
+        refill_chunk_frames: int | None = None,
         coalesce_floor_frames: int = 5,
         max_step_frames: int = 100,
         max_batch_size: int = 8,
@@ -76,6 +77,7 @@ class MossTTSLocalStreamingVocoderScheduler(
         vocoder_cuda_graph: bool = True,
         vocoder_cuda_graph_frames: list[int] | None = None,
         vocoder_cuda_graph_min_free_gb: float = 3.0,
+        stream_output_pcm16: bool = True,
     ) -> None:
         if stream_slots < 1:
             raise ValueError(f"stream_slots must be >= 1, got {stream_slots}")
@@ -128,6 +130,14 @@ class MossTTSLocalStreamingVocoderScheduler(
         # Coalesce up to one full set of streaming lanes per pump, not the offline batch width.
         self.stream_chunk_batch_max = self.stream_slots
         self.stream_chunk_frames = int(stream_chunk_frames)
+        self.refill_chunk_frames = refill_chunk_frames
+        if (
+            refill_chunk_frames is not None
+            and not 0 < refill_chunk_frames <= stream_chunk_frames
+        ):
+            raise ValueError("refill_chunk_frames must be in (0, stream_chunk_frames]")
+        else:
+            pass
         self.default_initial_chunk_frames = max(
             0, min(int(initial_chunk_frames), int(stream_chunk_frames))
         )
@@ -137,6 +147,7 @@ class MossTTSLocalStreamingVocoderScheduler(
         self.max_step_frames = int(max_step_frames)
         self.n_vq = int(n_vq)
         self.session: CodecStreamSession | None = None
+        self.stream_output_pcm16 = stream_output_pcm16
         self.vocoder_cuda_graph = bool(vocoder_cuda_graph)
         self.vocoder_cuda_graph_frames = (
             [int(t) for t in vocoder_cuda_graph_frames]
@@ -300,7 +311,7 @@ class MossTTSLocalStreamingVocoderScheduler(
     ) -> dict[str, bytes | list[int] | str | int]:
         del request_id
         return audio_waveform_payload(
-            waveform.detach().to("cpu", torch.float32),
+            waveform,
             sample_rate=self.sample_rate,
             modality="audio",
             source_hint=f"{_SOURCE_HINT} streaming",
@@ -350,10 +361,15 @@ class MossTTSLocalStreamingVocoderScheduler(
             pass
 
     def has_ready_work(self) -> bool:
-        return bool(
-            self.select_step_participants()
-            or self.pending_done.intersection(self.stream_payloads)
-        )
+        return any(
+            state.slot is not None
+            and state.threshold > 0
+            and (
+                len(state.pending) >= state.threshold
+                or (request_id in self.pending_done and state.pending)
+            )
+            for request_id, state in self.stream_state_items()
+        ) or bool(self.pending_done.intersection(self.stream_payloads))
 
     def on_stream_done(self, request_id: str) -> None:
         # note (Zhang Yiyang): Queue final frames so completed requests can share a decode batch.
@@ -400,19 +416,15 @@ class MossTTSLocalStreamingVocoderScheduler(
             return []
         else:
             pass
-        # note (Zhang Yiyang): Decode short final tails separately to preserve ongoing chunk sizes.
-        tails = [
+        regular_due = [
             entry
             for entry in due
-            if entry[0] in self.pending_done and len(entry[1].pending) < join_floor
+            if entry[0] not in self.pending_done or len(entry[1].pending) >= join_floor
         ]
-        if tails:
-            return tails
-        else:
-            pass
-        floor = min(
-            min(len(state.pending) for _, state in due),
-            join_floor,
+        floor = (
+            min(min(len(state.pending) for _, state in regular_due), join_floor)
+            if regular_due
+            else join_floor
         )
         return [
             entry
@@ -420,26 +432,57 @@ class MossTTSLocalStreamingVocoderScheduler(
             if self.can_join_coalesced_step(entry[0], entry[1], floor)
         ]
 
+    def refill_frames(self, state: LocalStreamState) -> int:
+        if not state.initial_chunk_frames:
+            return self.stream_chunk_frames
+        else:
+            pass
+        return min(
+            self.refill_chunk_frames
+            or 2 * (state.initial_chunk_frames or self.stream_chunk_frames),
+            self.stream_chunk_frames,
+        )
+
     def build_step_plan(
         self, participants: list[tuple[str, LocalStreamState]]
     ) -> CoalescedStepPlan:
-        """Build one uniform step while preserving first-chunk boundaries."""
-        step_t = min(
-            min(len(state.pending) for _, state in participants),
-            self.stream_chunk_frames,
+        """Bound first-packet work while batching different ready lengths."""
+        frame_limit = self.stream_chunk_frames
+        if any(
+            not self.stream_has_emitted(request_id) for request_id, _ in participants
+        ):
+            frame_limit = min(
+                frame_limit,
+                max(
+                    max(
+                        state.initial_chunk_frames or self.stream_chunk_frames,
+                        self.refill_frames(state),
+                    )
+                    for request_id, state in participants
+                    if not self.stream_has_emitted(request_id)
+                ),
+            )
+        else:
+            pass
+        frame_counts = [
+            min(len(state.pending), state.threshold, frame_limit)
+            for _, state in participants
+        ]
+        packed_codes = torch.stack(
+            [
+                frame
+                for (_, state), frames in zip(participants, frame_counts)
+                for frame in state.pending[:frames]
+            ],
+            dim=1,
         )
-        for request_id, state in participants:
-            if not self.stream_has_emitted(request_id):
-                step_t = min(step_t, state.threshold)
-            else:
-                pass
-        return CoalescedStepPlan(
-            step_t=step_t,
-            slot_codes={
-                state.slot: torch.stack(state.pending[:step_t], dim=1)
-                for _, state in participants
-            },
-        )
+        slot_codes = {
+            state.slot: codes
+            for (_, state), codes in zip(
+                participants, packed_codes.split(frame_counts, dim=1)
+            )
+        }
+        return CoalescedStepPlan(step_t=max(frame_counts), slot_codes=slot_codes)
 
     def run_step(
         self,
@@ -449,13 +492,22 @@ class MossTTSLocalStreamingVocoderScheduler(
         decoded = self.ensure_session().step(plan.slot_codes)
         out: dict[str, torch.Tensor] = {}
         for request_id, state in participants:
-            del state.pending[: plan.step_t]
-            waveform = self.trim_stream_prefix(state, decoded[state.slot], plan.step_t)
+            consumed_frames = plan.slot_codes[state.slot].shape[1]
+            del state.pending[:consumed_frames]
+            waveform = self.trim_stream_prefix(
+                state, decoded[state.slot], consumed_frames
+            )
             if waveform is None:
                 continue
             else:
-                state.threshold = self.stream_chunk_frames
-                out[request_id] = waveform
+                pass
+            state.threshold = (
+                self.refill_frames(state)
+                if state.initial_chunk_frames
+                and not self.stream_has_emitted(request_id)
+                else self.stream_chunk_frames
+            )
+            out[request_id] = waveform
         return out
 
     def trim_stream_prefix(
@@ -481,7 +533,12 @@ class MossTTSLocalStreamingVocoderScheduler(
             return False
         else:
             pass
-        return len(state.pending) >= floor
+        # note (Zhang Yiyang): Early coalescing must not fragment every refill into first-packet-sized chunks.
+        refill_frames = min(
+            state.threshold,
+            self.refill_frames(state),
+        )
+        return len(state.pending) >= max(floor, refill_frames)
 
     def ensure_session(self) -> CodecStreamSession:
         if self.session is None:
@@ -489,6 +546,21 @@ class MossTTSLocalStreamingVocoderScheduler(
                 self.codec,
                 stream_slots=self.stream_slots,
                 n_vq=self.n_vq,
+                stream_output_pcm16=self.stream_output_pcm16,
+                frame_sizes=self.vocoder_cuda_graph_capture_frames(),
+                batch_sizes=sorted(
+                    {
+                        size
+                        for size in [
+                            1,
+                            2,
+                            4,
+                            *range(8, self.stream_slots, 4),
+                            self.stream_slots,
+                        ]
+                        if size <= self.stream_slots
+                    }
+                ),
             )
         else:
             pass
@@ -501,10 +573,15 @@ class MossTTSLocalStreamingVocoderScheduler(
             return sorted(set(self.vocoder_cuda_graph_frames))
         else:
             pass
-        # Note (Zhang Yiyang): Capture every emitted remainder length because
-        # frame padding advances causal state; explicit frames may narrow it.
         max_frame = min(self.stream_chunk_frames, self.max_step_frames)
-        return list(range(1, max_frame + 1))
+        initial = self.default_initial_chunk_frames or max_frame
+        return sorted(
+            {
+                initial,
+                min(self.refill_chunk_frames or 2 * initial, max_frame),
+                max_frame,
+            }
+        )
 
     def codec_on_cuda(self) -> bool:
         try:

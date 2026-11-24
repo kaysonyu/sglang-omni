@@ -315,7 +315,12 @@ def test_continuation_stream_and_usage_exclude_prefix() -> None:
         ),
         audio_prefix_codes=prefix,
         output_codes=list(frames[:1]),
-        stream_metadata={"stream": True, "n_vq": 2, "audio_prefix_frames": 2},
+        stream_metadata={
+            "stream": True,
+            "n_vq": 2,
+            "audio_prefix_frames": 2,
+            "initial_codec_chunk_frames": 1,
+        },
         stage_payload=StagePayload(
             request_id="prefix", request=OmniRequest(inputs="hello"), data={}
         ),

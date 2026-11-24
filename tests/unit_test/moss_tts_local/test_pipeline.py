@@ -1171,6 +1171,7 @@ def test_create_preprocessing_executor_cache_toggles(monkeypatch):
         sample_rate = 48000
         number_channels = 2
         model = types.SimpleNamespace(encoder_dtype=torch.float32)
+        should_normalize_loudness = True
 
     monkeypatch.setattr(
         stages, "load_moss_tts_local_processor", lambda *a, **k: FakeProcessor()

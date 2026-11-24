@@ -16,9 +16,42 @@ except ImportError:  # pragma: no cover - depends on runtime image
 _EXACT_ROPE_BLOCK_SIZE = 256
 _EXACT_ROPE_NUM_WARPS = 4
 _STREAMING_KV_BLOCK_SIZE = 512
+STREAMING_ATTENTION_BLOCK_SIZE = 256
+# note (Zhang Yiyang): H200 sweeps favor wider copies above 512K history elements.
+STREAMING_WIDE_COPY_MIN_ELEMENTS = 1 << 19
 
 
 if triton is not None and hasattr(tl, "inline_asm_elementwise"):
+
+    @triton.jit
+    def exact_interleaved_rope_values(qr, qi, kr, ki, cos, sin):
+        # note (Zhang Yiyang): Preserve the source FP32 rounding before the store.
+        qor, qoi, kor, koi = tl.inline_asm_elementwise(
+            asm="""
+            {
+                .reg .f32 a;
+                .reg .f32 b;
+                mul.rn.f32 a, $4, $8;
+                mul.rn.f32 b, $5, $9;
+                sub.rn.f32 $0, a, b;
+                mul.rn.f32 a, $4, $9;
+                mul.rn.f32 b, $5, $8;
+                add.rn.f32 $1, a, b;
+                mul.rn.f32 a, $6, $8;
+                mul.rn.f32 b, $7, $9;
+                sub.rn.f32 $2, a, b;
+                mul.rn.f32 a, $6, $9;
+                mul.rn.f32 b, $7, $8;
+                add.rn.f32 $3, a, b;
+            }
+            """,
+            constraints="=f,=f,=f,=f,f,f,f,f,f,f",
+            args=[qr, qi, kr, ki, cos, sin],
+            dtype=(tl.float32, tl.float32, tl.float32, tl.float32),
+            is_pure=True,
+            pack=1,
+        )
+        return qor, qoi, kor, koi
 
     @triton.jit
     def exact_interleaved_rope_kernel(
@@ -58,35 +91,7 @@ if triton is not None and hasattr(tl, "inline_asm_elementwise"):
         kr = tl.load(k_base, mask=mask).to(tl.float32)
         ki = tl.load(k_base + 1, mask=mask).to(tl.float32)
 
-        # Note (Zhang Yiyang): The source implementation materializes each FP32
-        # multiply before the add/subtract. Explicit rounding prevents contraction
-        # into FMAs and keeps the fused kernel bitwise-equivalent after the
-        # low-precision store.
-        qor, qoi, kor, koi = tl.inline_asm_elementwise(
-            asm="""
-            {
-                .reg .f32 a;
-                .reg .f32 b;
-                mul.rn.f32 a, $4, $8;
-                mul.rn.f32 b, $5, $9;
-                sub.rn.f32 $0, a, b;
-                mul.rn.f32 a, $4, $9;
-                mul.rn.f32 b, $5, $8;
-                add.rn.f32 $1, a, b;
-                mul.rn.f32 a, $6, $8;
-                mul.rn.f32 b, $7, $9;
-                sub.rn.f32 $2, a, b;
-                mul.rn.f32 a, $6, $9;
-                mul.rn.f32 b, $7, $8;
-                add.rn.f32 $3, a, b;
-            }
-            """,
-            constraints="=f,=f,=f,=f,f,f,f,f,f,f",
-            args=[qr, qi, kr, ki, cos, sin],
-            dtype=(tl.float32, tl.float32, tl.float32, tl.float32),
-            is_pure=True,
-            pack=1,
-        )
+        qor, qoi, kor, koi = exact_interleaved_rope_values(qr, qi, kr, ki, cos, sin)
         tl.store(q_base, qor, mask=mask)
         tl.store(q_base + 1, qoi, mask=mask)
         tl.store(k_base, kor, mask=mask)
@@ -159,6 +164,55 @@ def apply_exact_interleaved_rope_inplace(
 
 if triton is not None:
 
+    @triton.jit(
+        do_not_specialize=["samples", "row_stride", "channel_stride", "time_stride"]
+    )
+    def waveform_pcm16_kernel(
+        audio,
+        output,
+        samples,
+        row_stride,
+        channel_stride,
+        time_stride,
+        block: tl.constexpr,
+    ):
+        row = tl.program_id(2)
+        channel = tl.program_id(1)
+        time = tl.program_id(0) * block + tl.arange(0, block)
+        value = tl.load(
+            audio + row * row_stride + channel * channel_stride + time * time_stride,
+            time < samples,
+            other=0,
+        ).to(tl.float32)
+        value = tl.where(value == value, tl.clamp(value, -1.0, 1.0), 0.0)
+        tl.store(
+            output + (row * tl.num_programs(1) + channel) * samples + time,
+            (value * 32767.0).to(tl.int16),
+            time < samples,
+        )
+
+else:
+    waveform_pcm16_kernel = None
+
+
+def waveform_pcm16(audio: torch.Tensor) -> torch.Tensor:
+    """Quantize a strided [batch, channels, samples] waveform into planar PCM16."""
+    rows, channels, samples = audio.shape
+    output = torch.empty(
+        (rows, channels, samples), device=audio.device, dtype=torch.int16
+    )
+    if output.numel():
+        with torch.cuda.device(audio.device):
+            waveform_pcm16_kernel[(triton.cdiv(samples, 512), channels, rows)](
+                audio, output, samples, *audio.stride(), 512
+            )
+    else:
+        pass
+    return output
+
+
+if triton is not None:
+
     @triton.jit
     def streaming_kv_gather_kernel(
         cached_k,
@@ -168,6 +222,7 @@ if triton is not None:
         current_v,
         query_positions,
         slots,
+        input_lengths,
         all_k,
         all_v,
         key_positions,
@@ -180,6 +235,8 @@ if triton is not None:
         chunk_length: tl.constexpr,
         head_dim: tl.constexpr,
         block_size: tl.constexpr,
+        length_stride: tl.constexpr,
+        has_lengths: tl.constexpr,
     ):
         row = tl.program_id(0)
         index = tl.program_id(1) * block_size + tl.arange(0, block_size)
@@ -241,6 +298,11 @@ if triton is not None:
             position_mask & ~old,
             other=0,
         )
+        if has_lengths:
+            row_length = tl.load(input_lengths + row * length_stride)
+            new_position = tl.where(position - context < row_length, new_position, -1)
+        else:
+            pass
         tl.store(
             key_positions + row * length + position,
             tl.where(old, old_position, new_position),
@@ -258,6 +320,7 @@ if triton is not None:
         key_positions,
         slots,
         valid_rows,
+        input_lengths,
         cached_k_strides: tl.constexpr,
         cached_v_strides: tl.constexpr,
         num_heads: tl.constexpr,
@@ -265,11 +328,17 @@ if triton is not None:
         chunk_length: tl.constexpr,
         head_dim: tl.constexpr,
         block_size: tl.constexpr,
+        length_stride: tl.constexpr,
+        has_lengths: tl.constexpr,
     ):
         row = tl.program_id(0)
         index = tl.program_id(1) * block_size + tl.arange(0, block_size)
         valid = tl.load(valid_rows + row)
         slot = tl.load(slots + row)
+        if has_lengths:
+            row_length = tl.load(input_lengths + row * length_stride)
+        else:
+            row_length = chunk_length
         mask = (index < num_heads * context * head_dim) & valid
         head = index // (context * head_dim)
         position = (index // head_dim) % context
@@ -278,9 +347,7 @@ if triton is not None:
         # from shifting persistent rows in place. The suffix starts at T,
         # including T >= C.
         source = (
-            (row * num_heads + head) * (context + chunk_length)
-            + position
-            + chunk_length
+            (row * num_heads + head) * (context + chunk_length) + position + row_length
         ) * head_dim + dim
         k = tl.load(all_k + source, mask, other=0)
         v = tl.load(all_v + source, mask, other=0)
@@ -304,7 +371,7 @@ if triton is not None:
         )
         position_mask = mask & (head == 0) & (dim == 0)
         next_position = tl.load(
-            key_positions + row * (context + chunk_length) + position + chunk_length,
+            key_positions + row * (context + chunk_length) + position + row_length,
             position_mask,
             other=-1,
         )
@@ -313,7 +380,7 @@ if triton is not None:
         )
         if tl.program_id(1) == 0:
             offset = tl.load(offsets + slot, valid, other=0)
-            tl.store(offsets + slot, offset + chunk_length, valid)
+            tl.store(offsets + slot, offset + row_length, valid)
         else:
             pass
 
@@ -372,6 +439,7 @@ def gather_streaming_kv(
     current_v: torch.Tensor,
     query_positions: torch.Tensor,
     slots: torch.Tensor,
+    input_lengths: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Gather and append chronological K/V for eligible indexed inference.
 
@@ -402,6 +470,7 @@ def gather_streaming_kv(
             current_v,
             query_positions,
             slots,
+            input_lengths,
             all_k,
             all_v,
             key_positions,
@@ -414,6 +483,8 @@ def gather_streaming_kv(
             chunk_length,
             head_dim,
             block_size,
+            input_lengths.stride(0) if input_lengths is not None else 0,
+            input_lengths is not None,
             num_warps=4,
         )
     return all_k, all_v, key_positions
@@ -429,6 +500,7 @@ def commit_streaming_kv_(
     key_positions: torch.Tensor,
     slots: torch.Tensor,
     valid_rows: torch.Tensor,
+    input_lengths: torch.Tensor | None = None,
 ) -> None:
     """Commit a gather result to unique valid slots, preserving inactive rows.
 
@@ -439,7 +511,10 @@ def commit_streaming_kv_(
     batch_size, num_heads, length, head_dim = all_k.shape
     context = cached_k.shape[2]
     chunk_length = length - context
-    block_size = _STREAMING_KV_BLOCK_SIZE
+    copy_elements = batch_size * num_heads * context * head_dim
+    block_size = _STREAMING_KV_BLOCK_SIZE * (
+        2 if copy_elements >= STREAMING_WIDE_COPY_MIN_ELEMENTS else 1
+    )
     with torch.cuda.device(all_k.device):
         streaming_kv_commit_kernel[
             (batch_size, triton.cdiv(num_heads * context * head_dim, block_size))
@@ -453,6 +528,7 @@ def commit_streaming_kv_(
             key_positions,
             slots,
             valid_rows,
+            input_lengths,
             cached_k.stride(),
             cached_v.stride(),
             num_heads,
@@ -460,8 +536,473 @@ def commit_streaming_kv_(
             chunk_length,
             head_dim,
             block_size,
+            input_lengths.stride(0) if input_lengths is not None else 0,
+            input_lengths is not None,
             num_warps=4,
         )
+
+
+if triton is not None and hasattr(tl, "inline_asm_elementwise"):
+
+    @triton.jit
+    def streaming_attention_prepare_kernel(
+        q,
+        k,
+        v,
+        cached_k,
+        cached_v,
+        cached_positions,
+        offsets,
+        slots,
+        cos_sin,
+        input_lengths,
+        q_out,
+        all_k,
+        all_v,
+        query_positions,
+        key_positions,
+        attention_mask,
+        q_strides: tl.constexpr,
+        k_strides: tl.constexpr,
+        v_strides: tl.constexpr,
+        cached_k_strides: tl.constexpr,
+        cached_v_strides: tl.constexpr,
+        num_heads: tl.constexpr,
+        context: tl.constexpr,
+        chunk_length: tl.constexpr,
+        head_dim: tl.constexpr,
+        history_blocks: tl.constexpr,
+        rope_blocks: tl.constexpr,
+        block_size: tl.constexpr,
+        length_stride: tl.constexpr,
+        has_lengths: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        block = tl.program_id(1)
+        lanes = tl.arange(0, block_size)
+        length: tl.constexpr = context + chunk_length
+        slot = tl.load(slots + row)
+        offset = tl.load(offsets + slot)
+        if has_lengths:
+            row_length = tl.load(input_lengths + row * length_stride)
+        else:
+            row_length = chunk_length
+        if block < history_blocks:
+            index = block * block_size + lanes
+            mask = index < num_heads * context * head_dim
+            head = index // (context * head_dim)
+            token = (index // head_dim) % context
+            dim = index % head_dim
+            old_key = tl.load(
+                cached_k
+                + slot * cached_k_strides[0]
+                + head * cached_k_strides[1]
+                + token * cached_k_strides[2]
+                + dim * cached_k_strides[3],
+                mask,
+                other=0,
+            )
+            old_value = tl.load(
+                cached_v
+                + slot * cached_v_strides[0]
+                + head * cached_v_strides[1]
+                + token * cached_v_strides[2]
+                + dim * cached_v_strides[3],
+                mask,
+                other=0,
+            )
+            destination = ((row * num_heads + head) * length + token) * head_dim + dim
+            tl.store(all_k + destination, old_key, mask)
+            tl.store(all_v + destination, old_value, mask)
+            position_mask = mask & (head == 0) & (dim == 0)
+            position = tl.load(
+                cached_positions + slot * context + token, position_mask, other=-1
+            )
+            tl.store(key_positions + row * length + token, position, position_mask)
+        elif block < history_blocks + rope_blocks:
+            half_dim: tl.constexpr = head_dim // 2
+            index = (block - history_blocks) * block_size + lanes
+            mask = index < chunk_length * num_heads * half_dim
+            token = index // (num_heads * half_dim)
+            head = (index // half_dim) % num_heads
+            pair = index % half_dim
+            position = offset + token
+            # note (Zhang Yiyang): Dummy queries must stay inside the fixed RoPE table.
+            rope_position = tl.where(token < row_length, position, 0)
+            cos = tl.load(cos_sin + rope_position * head_dim + pair, mask, other=0).to(
+                tl.float32
+            )
+            sin = tl.load(
+                cos_sin + rope_position * head_dim + half_dim + pair, mask, other=0
+            ).to(tl.float32)
+            query_base = (
+                q
+                + row * q_strides[0]
+                + head * q_strides[1]
+                + token * q_strides[2]
+                + pair * 2 * q_strides[3]
+            )
+            key_base = (
+                k
+                + row * k_strides[0]
+                + head * k_strides[1]
+                + token * k_strides[2]
+                + pair * 2 * k_strides[3]
+            )
+            value_base = (
+                v
+                + row * v_strides[0]
+                + head * v_strides[1]
+                + token * v_strides[2]
+                + pair * 2 * v_strides[3]
+            )
+            components = tl.arange(0, 2)
+            # note (Zhang Yiyang): Load adjacent components together to avoid stride-two transactions.
+            qr, qi = tl.split(
+                tl.load(
+                    query_base[:, None] + components[None, :] * q_strides[3],
+                    mask[:, None],
+                    other=0,
+                ).to(tl.float32)
+            )
+            kr, ki = tl.split(
+                tl.load(
+                    key_base[:, None] + components[None, :] * k_strides[3],
+                    mask[:, None],
+                    other=0,
+                ).to(tl.float32)
+            )
+            qor, qoi, kor, koi = exact_interleaved_rope_values(qr, qi, kr, ki, cos, sin)
+            query_destination = (
+                (row * chunk_length + token) * num_heads + head
+            ) * head_dim + pair * 2
+            kv_destination = (
+                (row * num_heads + head) * length + context + token
+            ) * head_dim + pair * 2
+            tl.store(
+                q_out + query_destination[:, None] + components[None, :],
+                tl.join(qor, qoi),
+                mask[:, None],
+            )
+            tl.store(
+                all_k + kv_destination[:, None] + components[None, :],
+                tl.join(kor, koi),
+                mask[:, None],
+            )
+            values = tl.load(
+                value_base[:, None] + components[None, :] * v_strides[3],
+                mask[:, None],
+                other=0,
+            )
+            tl.store(
+                all_v + kv_destination[:, None] + components[None, :],
+                values,
+                mask[:, None],
+            )
+            position_mask = mask & (head == 0) & (pair == 0)
+            tl.store(
+                query_positions + row * chunk_length + token, position, position_mask
+            )
+            tl.store(
+                key_positions + row * length + context + token,
+                tl.where(token < row_length, position, -1),
+                position_mask,
+            )
+        else:
+            index = (block - history_blocks - rope_blocks) * block_size + lanes
+            mask = index < chunk_length * length
+            query_index = index // length
+            key_index = index % length
+            query_position = offset + query_index
+            old_position = tl.load(
+                cached_positions + slot * context + key_index,
+                mask & (key_index < context),
+                other=-1,
+            )
+            key_position = tl.where(
+                key_index < context,
+                old_position,
+                tl.where(
+                    key_index - context < row_length, offset + key_index - context, -1
+                ),
+            )
+            distance = query_position - key_position
+            visible = (key_position >= 0) & (distance >= 0) & (distance < context)
+            tl.store(
+                attention_mask + row * chunk_length * length + index, visible, mask
+            )
+
+else:
+    streaming_attention_prepare_kernel = None
+
+
+def prepare_streaming_attention(
+    q: torch.Tensor,
+    current_k: torch.Tensor,
+    current_v: torch.Tensor,
+    cached_k: torch.Tensor,
+    cached_v: torch.Tensor,
+    cached_positions: torch.Tensor,
+    offsets: torch.Tensor,
+    slots: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    input_lengths: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+]:
+    batch_size, num_heads, chunk_length, head_dim = q.shape
+    context = cached_k.shape[2]
+    length = context + chunk_length
+    query_positions = torch.empty(
+        (batch_size, chunk_length), dtype=torch.long, device=q.device
+    )
+    key_positions = torch.empty((batch_size, length), dtype=torch.long, device=q.device)
+    all_k = torch.empty(
+        (batch_size, num_heads, length, head_dim),
+        dtype=current_k.dtype,
+        device=q.device,
+    )
+    all_v = torch.empty_like(all_k)
+    q_out = torch.empty(
+        (batch_size, chunk_length, num_heads, head_dim), dtype=q.dtype, device=q.device
+    )
+    attention_mask = torch.empty(
+        (batch_size, chunk_length, length), dtype=torch.bool, device=q.device
+    )
+    wide_copy = (
+        batch_size * num_heads * context * head_dim >= STREAMING_WIDE_COPY_MIN_ELEMENTS
+    )
+    block_size = STREAMING_ATTENTION_BLOCK_SIZE * (2 if wide_copy else 1)
+    history_blocks = triton.cdiv(num_heads * context * head_dim, block_size)
+    rope_blocks = triton.cdiv(chunk_length * num_heads * (head_dim // 2), block_size)
+    mask_blocks = triton.cdiv(chunk_length * length, block_size)
+    with torch.cuda.device(q.device):
+        streaming_attention_prepare_kernel[
+            (batch_size, history_blocks + rope_blocks + mask_blocks)
+        ](
+            q,
+            current_k,
+            current_v,
+            cached_k,
+            cached_v,
+            cached_positions,
+            offsets,
+            slots,
+            cos_sin_cache,
+            input_lengths,
+            q_out,
+            all_k,
+            all_v,
+            query_positions,
+            key_positions,
+            attention_mask,
+            q.stride(),
+            current_k.stride(),
+            current_v.stride(),
+            cached_k.stride(),
+            cached_v.stride(),
+            num_heads,
+            context,
+            chunk_length,
+            head_dim,
+            history_blocks,
+            rope_blocks,
+            block_size,
+            input_lengths.stride(0) if input_lengths is not None else 0,
+            input_lengths is not None,
+            num_warps=2 if wide_copy else 4,
+            enable_fp_fusion=False,
+        )
+    return (
+        q_out.transpose(1, 2),
+        all_k,
+        all_v,
+        query_positions,
+        key_positions,
+        attention_mask,
+    )
+
+
+if triton is not None:
+
+    @triton.jit(do_not_specialize=["elements"])
+    def scaled_residual_add_kernel(
+        residual,
+        values,
+        scale,
+        output,
+        elements,
+        channels: tl.constexpr,
+        RESIDUAL_DTYPE: tl.constexpr,
+        PRODUCT_DTYPE: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        elements = tl.multiple_of(elements, channels & -channels)
+        block_start = tl.program_id(0).to(tl.int64) * BLOCK
+        lanes = tl.arange(0, BLOCK)
+        offsets = block_start + lanes
+        scale_offsets = ((block_start % channels).to(tl.int32) + lanes) % channels
+        skip = (
+            tl.load(residual + offsets, offsets < elements, other=0)
+            .to(RESIDUAL_DTYPE)
+            .to(tl.float32)
+        )
+        branch = tl.load(values + offsets, offsets < elements, other=0).to(tl.float32)
+        multiplier = tl.load(scale + scale_offsets).to(tl.float32)
+        # note (Zhang Yiyang): The original scale multiplication rounds before addition.
+        product = (branch * multiplier).to(PRODUCT_DTYPE).to(tl.float32)
+        tl.store(output + offsets, skip + product, offsets < elements)
+
+else:
+    scaled_residual_add_kernel = None
+
+
+def scaled_residual_add(
+    residual: torch.Tensor,
+    values: torch.Tensor,
+    scale: torch.Tensor,
+    residual_dtype: torch.dtype,
+) -> torch.Tensor:
+    if (
+        triton is not None
+        and residual.is_cuda
+        and residual.is_contiguous()
+        and values.is_contiguous()
+        and scale.is_contiguous()
+        and not torch.is_grad_enabled()
+        and residual_dtype in (torch.float32, torch.bfloat16, torch.float16)
+        and values.dtype in (torch.float32, torch.bfloat16, torch.float16)
+        and scale.dtype in (torch.float32, torch.bfloat16, torch.float16)
+    ):
+        dtypes = {
+            torch.float32: tl.float32,
+            torch.bfloat16: tl.bfloat16,
+            torch.float16: tl.float16,
+        }
+        product_dtype = torch.promote_types(values.dtype, scale.dtype)
+        output_dtype = torch.promote_types(residual_dtype, product_dtype)
+        output = torch.empty(residual.shape, dtype=output_dtype, device=residual.device)
+        with torch.cuda.device(residual.device):
+            scaled_residual_add_kernel[(triton.cdiv(residual.numel(), 512),)](
+                residual,
+                values,
+                scale,
+                output,
+                residual.numel(),
+                scale.numel(),
+                dtypes[residual_dtype],
+                dtypes[product_dtype],
+                512,
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
+        return output
+    else:
+        return residual.to(dtype=residual_dtype) + scale * values
+
+
+if triton is not None:
+
+    @triton.jit
+    def streaming_layer_norm_kernel(
+        values,
+        residual,
+        scale,
+        weight,
+        bias,
+        normalized,
+        summed,
+        channels: tl.constexpr,
+        epsilon: tl.constexpr,
+        has_residual: tl.constexpr,
+        product_dtype: tl.constexpr,
+        block_size: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        columns = tl.arange(0, block_size)
+        mask = columns < channels
+        offsets = row * channels + columns
+        value = tl.load(values + offsets, mask, other=0).to(tl.float32)
+        if has_residual:
+            multiplier = tl.load(scale + columns, mask, other=0).to(tl.float32)
+            skip = tl.load(residual + offsets, mask, other=0).to(tl.float32)
+            # note (Zhang Yiyang): Preserve the scale multiplication's materialized dtype.
+            product = (value * multiplier).to(product_dtype).to(tl.float32)
+            value = skip + product
+            tl.store(summed + offsets, value, mask)
+        else:
+            pass
+        mean = tl.sum(value, 0) / channels
+        difference = tl.where(mask, value - mean, 0)
+        variance = tl.sum(difference * difference, 0) / channels
+        inverse_std = tl.rsqrt(variance + epsilon)
+        gamma = tl.load(weight + columns, mask, other=0).to(tl.float32)
+        beta = tl.load(bias + columns, mask, other=0).to(tl.float32)
+        output = (value - mean) * inverse_std * gamma + beta
+        tl.store(normalized + offsets, output, mask)
+
+else:
+    streaming_layer_norm_kernel = None
+
+
+def streaming_layer_norm(
+    values: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    epsilon: float,
+    output_dtype: torch.dtype,
+    residual: torch.Tensor | None = None,
+    scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Normalize in FP32 and store the projection dtype, optionally adding a residual."""
+    if residual is not None:
+        assert scale is not None
+    else:
+        pass
+    if triton is None:
+        summed = (
+            values.float() if residual is None else residual.float() + values * scale
+        )
+        normalized = torch.nn.functional.layer_norm(
+            summed, (values.shape[-1],), weight.float(), bias.float(), epsilon
+        )
+        return normalized.to(output_dtype), summed if residual is not None else None
+    else:
+        channels = values.shape[-1]
+        normalized = torch.empty(values.shape, device=values.device, dtype=output_dtype)
+        summed = (
+            None
+            if residual is None
+            else torch.empty_like(residual, dtype=torch.float32)
+        )
+        dtypes = {
+            torch.float32: tl.float32,
+            torch.bfloat16: tl.bfloat16,
+            torch.float16: tl.float16,
+        }
+        product_dtype = (
+            torch.float32
+            if scale is None
+            else torch.promote_types(values.dtype, scale.dtype)
+        )
+        with torch.cuda.device(values.device):
+            streaming_layer_norm_kernel[(values.numel() // channels,)](
+                values,
+                residual,
+                scale,
+                weight,
+                bias,
+                normalized,
+                summed,
+                channels,
+                epsilon,
+                residual is not None,
+                dtypes[product_dtype],
+                triton.next_power_of_2(channels),
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
+        return normalized, summed
 
 
 __all__ = [
@@ -469,4 +1010,8 @@ __all__ = [
     "can_fuse_streaming_kv",
     "commit_streaming_kv_",
     "gather_streaming_kv",
+    "prepare_streaming_attention",
+    "scaled_residual_add",
+    "streaming_layer_norm",
+    "waveform_pcm16",
 ]

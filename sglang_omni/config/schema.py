@@ -83,7 +83,12 @@ def stage_process_name(stage: "StageConfig") -> str:
 
 logger = logging.getLogger(__name__)
 PLACEMENT_OWNED_FACTORY_KWARGS = frozenset(
-    {"gpu_id", "total_gpu_memory_fraction", "process_total_gpu_memory_fraction"}
+    {
+        "gpu_id",
+        "total_gpu_memory_fraction",
+        "process_total_gpu_memory_fraction",
+        "ipc_directory",
+    }
 )
 MAX_SPEECH_INPUT_CHARS: int = 4096
 

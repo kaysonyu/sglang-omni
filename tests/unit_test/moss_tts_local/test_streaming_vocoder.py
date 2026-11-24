@@ -82,6 +82,8 @@ class FakeCodec(nn.Module):
         super().__init__()
         self.dummy = nn.Parameter(torch.zeros(1))
         self.config = SimpleNamespace(sampling_rate=SAMPLE_RATE)
+        self.sampling_rate = SAMPLE_RATE
+        self.downsample_rate = SAMPLES_PER_FRAME
         self.decoder = nn.ModuleList([FakeDecoderStage()])
         self.quantizer = FakeQuantizer()
         self.offsets: torch.Tensor | None = None
@@ -767,7 +769,17 @@ def test_short_final_tail_does_not_fragment_ongoing_chunk(monkeypatch) -> None:
         for msg in messages
         if msg.type == "stream" and msg.request_id == "ongoing"
     ]
-    assert sizes == [5, 25]
+    assert sizes == [5, 10]
+    assert processor.audio_tokenizer.batch_shapes == [(N_VQ, 1, 5), (N_VQ, 2, 10)]
+    scheduler.handle_stream_done("ongoing")
+    scheduler.handle_streaming_new_request(
+        "ongoing", terminal_payload(ongoing, request_id="ongoing")
+    )
+    messages += drain(scheduler)
+    np.testing.assert_array_equal(
+        concat_stream_audio(messages, "ongoing"),
+        reference_waveform(ongoing[:, 1:]).numpy(),
+    )
     np.testing.assert_array_equal(
         concat_stream_audio(messages, "tail"),
         reference_waveform(tail[:, 1:]).numpy(),
@@ -897,7 +909,7 @@ def test_initial_chunk_frames_request_override(monkeypatch) -> None:
         for m in messages
         if m.type == "stream"
     ]
-    assert sizes == [2, 10, 2]
+    assert sizes == [2, 4, 8]
     audio = concat_stream_audio(messages, "req")
     np.testing.assert_array_equal(audio, reference_waveform(rows[:, 1:]).numpy())
 
@@ -960,14 +972,8 @@ def test_interleaved_streams_are_isolated(monkeypatch) -> None:
     np.testing.assert_array_equal(audio_b, reference_waveform(rows_b[:, 1:]).numpy())
 
 
-def test_near_due_streams_coalesce_into_one_step(monkeypatch) -> None:
-    """A due stream must not step alone past near-due peers.
-
-    A decode step costs one forward over the full slot width regardless of
-    how many slots are active, so when A (6 buffered, due) steps while B sits
-    at 5, B's own step a moment later doubles the GPU work. The pump must
-    instead step both at T=5 in a single _decode_frame call.
-    """
+def test_partial_refill_waits_for_its_next_chunk(monkeypatch) -> None:
+    """A peer's due chunk must not fragment an unfinished refill."""
     processor = FakeProcessor()
     codec = processor.audio_tokenizer
     scheduler = make_scheduler(
@@ -1015,12 +1021,11 @@ def test_near_due_streams_coalesce_into_one_step(monkeypatch) -> None:
         if msg.type == "stream"
     }
     assert sizes == {
-        "a": 5 * SAMPLES_PER_FRAME,
-        "b": 5 * SAMPLES_PER_FRAME,
+        "a": 6 * SAMPLES_PER_FRAME,
     }
+    assert len(scheduler.stream_states["b"].pending) == 5
     messages += coalesced
-    # Finishing both streams must still produce exactly the offline waveform,
-    # proving the rider step advanced B's slot state correctly.
+    # note (Zhang Yiyang): Deferred frames must remain intact through completion.
     scheduler.handle_stream_done("a")
     scheduler.handle_streaming_new_request(
         "a", terminal_payload(rows_a, request_id="a")
@@ -1118,7 +1123,7 @@ def test_slot_reacquisition_preserves_initial_chunk_boundary(monkeypatch) -> Non
         for msg in messages
         if msg.type == "stream" and msg.request_id == "starved"
     ]
-    assert first_chunk_sizes == [1]
+    assert first_chunk_sizes == [1, 2]
 
     scheduler.handle_stream_done("starved")
     scheduler.handle_streaming_new_request(
@@ -1461,15 +1466,13 @@ def test_decode_step_failure_fails_participants_only(monkeypatch) -> None:
     assert [m.type for m in early] == ["stream"]
     assert early[0].request_id == "c"
 
-    # "b" first emits its configured initial chunk, then buffers below its
-    # steady threshold. When "a" crosses its 2-frame initial threshold, "b" can
-    # ride along because it did not opt out of smaller initial chunks.
-    rows_b = make_rows(5, seed=101)
-    for index, row in enumerate(rows_b):
+    rows_b = make_rows(6, seed=101)
+    for index, row in enumerate(rows_b[:5]):
         scheduler.handle_stream_chunk("b", stream_item(row, metadata, index))
     early_b = drain(scheduler)
     assert [m.type for m in early_b] == ["stream"]
     assert early_b[0].request_id == "b"
+    scheduler.handle_stream_chunk("b", stream_item(rows_b[5], metadata, 5))
     rows_a = make_rows(2, seed=102)
     for index, row in enumerate(rows_a):
         scheduler.handle_stream_chunk("a", stream_item(row, metadata, index))
@@ -1541,7 +1544,9 @@ class FakeCudaGraphRunner:
     def captured_frames(self) -> list:
         return list(self.frames)
 
-    def decode_step(self, codes_step, state_slot_ids, valid_rows=None):
+    def decode_step(
+        self, codes_step, state_slot_ids, valid_rows=None, codes_lengths=None
+    ):
         return None
 
 
@@ -1561,6 +1566,7 @@ class FakeVocoderCudaGraphRunner:
         codes_step: torch.Tensor,
         state_slot_ids: torch.Tensor,
         valid_rows: torch.Tensor | None = None,
+        codes_lengths: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         self.calls.append(
             (tuple(codes_step.shape), state_slot_ids.detach().to("cpu").tolist())
@@ -1574,7 +1580,11 @@ class FakeVocoderCudaGraphRunner:
         audio[:batch_size, 0].fill_(3.0)
         audio[:batch_size, 1].fill_(-3.0)
         lengths = torch.zeros(self.bucket_size, dtype=torch.long)
-        lengths[:batch_size] = step_t * self.samples_per_frame
+        lengths[:batch_size] = (
+            step_t * self.samples_per_frame
+            if codes_lengths is None
+            else codes_lengths * self.samples_per_frame
+        )
         return audio, lengths
 
 
@@ -1640,9 +1650,12 @@ def test_vocoder_factory_resolves_graph_policy_before_loading(monkeypatch) -> No
 
 @pytest.mark.parametrize(
     "kwargs,expected",
-    [({"stream_chunk_frames": 4, "initial_chunk_frames": 2}, [1, 2, 3, 4])],
+    [
+        ({}, [5, 10, 25]),
+        ({"stream_chunk_frames": 4, "initial_chunk_frames": 2}, [2, 4]),
+    ],
 )
-def test_default_cuda_graph_frames_cover_stream_chunk_exactly(
+def test_default_cuda_graph_frames_cover_initial_refill_and_steady_chunks(
     monkeypatch, kwargs, expected
 ) -> None:
     captured: list[list[int]] = []
@@ -1871,4 +1884,107 @@ def test_low_vram_capture_attempted_once_no_reprobe(monkeypatch) -> None:
     ), f"re-probe storm: capture attempted {len(calls)}x, expected 1"
     np.testing.assert_array_equal(
         concat_stream_audio(messages, "s"), reference_waveform(rows[:, 1:]).numpy()
+    )
+
+
+def test_completed_tail_batch_preserves_each_rows_actual_frames(monkeypatch) -> None:
+    processor = FakeProcessor()
+    scheduler = make_scheduler(monkeypatch, processor, stream_slots=2)
+    ongoing = make_rows(30, seed=62)
+    tail = make_rows(1, seed=63)
+    scheduler.handle_stream_chunk("ongoing", stream_item(ongoing[:5], make_metadata()))
+    drain(scheduler)
+    scheduler.handle_stream_chunk("ongoing", stream_item(ongoing[5:], make_metadata()))
+    scheduler.handle_stream_chunk("tail", stream_item(tail, make_metadata()))
+    scheduler.handle_stream_done("tail")
+    participants = scheduler.select_step_participants()
+    plan = scheduler.build_step_plan(participants)
+    before = processor.audio_tokenizer.offsets.clone()
+    decoded = scheduler.run_step(participants, plan)
+    for request_id, state in participants:
+        frames = 1 if request_id == "tail" else 10
+        assert plan.slot_codes[state.slot].shape[1] == frames
+        assert (
+            processor.audio_tokenizer.offsets[state.slot] == before[state.slot] + frames
+        )
+        assert decoded[request_id].shape[-1] == frames * SAMPLES_PER_FRAME
+
+
+def test_final_tail_does_not_fragment_partial_refill(monkeypatch) -> None:
+    processor = FakeProcessor()
+    scheduler = make_scheduler(monkeypatch, processor, stream_slots=2)
+    ongoing = make_rows(10, seed=62)
+    tail = make_rows(1, seed=63)
+    scheduler.handle_stream_chunk("ongoing", stream_item(ongoing[:5], make_metadata()))
+    messages = drain(scheduler)
+    scheduler.handle_stream_chunk("ongoing", stream_item(ongoing[5:], make_metadata()))
+    scheduler.handle_stream_chunk("tail", stream_item(tail, make_metadata()))
+    scheduler.handle_stream_done("tail")
+    scheduler.handle_streaming_new_request(
+        "tail", terminal_payload(tail, request_id="tail")
+    )
+    messages += drain(scheduler)
+    assert processor.audio_tokenizer.batch_shapes == [(N_VQ, 1, 5), (N_VQ, 1, 5)]
+    assert len(scheduler.stream_states["ongoing"].pending) == 5
+    scheduler.handle_stream_done("ongoing")
+    scheduler.handle_streaming_new_request(
+        "ongoing", terminal_payload(ongoing, request_id="ongoing")
+    )
+    messages += drain(scheduler)
+    np.testing.assert_array_equal(
+        concat_stream_audio(messages, "ongoing"),
+        reference_waveform(ongoing[:, 1:]).numpy(),
+    )
+    np.testing.assert_array_equal(
+        concat_stream_audio(messages, "tail"), reference_waveform(tail[:, 1:]).numpy()
+    )
+    assert not scheduler.ensure_session().stream_slots_in_use
+
+
+@pytest.mark.parametrize(
+    "initial_frames, expected_chunks",
+    [
+        (None, [4, 10, 25, 11]),
+        (0, [25, 25]),
+        (3, [3, 10, 25, 12]),
+        (10, [10, 10, 25, 5]),
+        (20, [20, 10, 20]),
+    ],
+)
+def test_independent_refill_respects_request_initial_frames(
+    initial_frames, expected_chunks
+) -> None:
+    processor = FakeProcessor()
+    scheduler = MossTTSLocalStreamingVocoderScheduler(
+        processor.audio_tokenizer,
+        n_vq=N_VQ,
+        sample_rate=SAMPLE_RATE,
+        initial_chunk_frames=4,
+        refill_chunk_frames=10,
+        stream_chunk_frames=25,
+        vocoder_cuda_graph=False,
+    )
+    assert scheduler.vocoder_cuda_graph_capture_frames() == [4, 10, 25]
+    options = (
+        {}
+        if initial_frames is None
+        else {INITIAL_CODEC_CHUNK_FRAMES_PARAM: initial_frames}
+    )
+    rows = make_rows(50, seed=107)
+    messages = run_stream(
+        scheduler,
+        rows,
+        request_id="first-refill",
+        metadata=make_metadata(**options),
+        params={"stream": True, **options},
+    )
+    chunks = [
+        decode_audio(message.data).shape[1] // SAMPLES_PER_FRAME
+        for message in messages
+        if message.type == "stream"
+    ]
+    assert chunks == expected_chunks
+    np.testing.assert_array_equal(
+        concat_stream_audio(messages, "first-refill"),
+        reference_waveform(rows[:, 1:]).numpy(),
     )

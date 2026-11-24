@@ -35,11 +35,20 @@ def audio_waveform_payload(
     mono-style rank-1, preserving the historical behavior.
     """
     if isinstance(audio, torch.Tensor):
-        audio = audio.detach().float().cpu().numpy()
+        audio = audio.detach()
+        if audio.dtype != torch.int16:
+            audio = audio.float()
+        else:
+            pass
+        audio = audio.cpu().numpy()
     else:
         pass
     try:
-        array = np.asarray(audio, dtype=np.float32)
+        array = np.asarray(audio)
+        if array.dtype != np.int16:
+            array = array.astype(np.float32, copy=False)
+        else:
+            pass
         if not (keep_channels and array.ndim == 2):
             array = array.reshape(-1)
         else:
@@ -52,7 +61,7 @@ def audio_waveform_payload(
     payload: dict[str, bytes | list[int] | str | int] = {
         "audio_waveform": array.tobytes(),
         "audio_waveform_shape": list(array.shape),
-        "audio_waveform_dtype": "float32",
+        "audio_waveform_dtype": array.dtype.name,
     }
     if sample_rate is not None:
         payload["sample_rate"] = int(sample_rate)

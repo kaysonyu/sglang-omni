@@ -710,7 +710,17 @@ class StreamingVocoderBase(
         else:
             for message in self.reply_unit_start(request_id, operation):
                 self.outbox.put(message)
-            samples = waveform.detach().reshape(-1).to(torch.float32).cpu().numpy()
+            samples = waveform.detach().to(torch.float32)
+            if waveform.dtype == torch.int16:
+                samples = samples / 32768.0
+            else:
+                pass
+            # note (Zhang Yiyang): The session PCM_F32 port carries mono frames at the declared sample rate.
+            if samples.ndim > 1:
+                samples = samples.flatten(0, -2).mean(dim=0)
+            else:
+                pass
+            samples = samples.cpu().reshape(-1).numpy()
             duration_ms = len(samples) * 1000 / self.sample_rate
             chunk = TimedChunk(
                 AUDIO,

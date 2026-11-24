@@ -89,8 +89,17 @@ def test_to_numpy():
     assert np.allclose(expected, res_bytes, atol=1e-4)
 
 
-def test_encode_pcm():
-    audio = np.array([0.0, 0.5, -1.0, 1.2], dtype=np.float32)
+def test_pcm16_converts_to_unit_float_for_concatenation_and_resampling():
+    pcm = np.array([-32768, 8192, 16384], dtype=np.int16)
+    mixed = np.concatenate([to_numpy(pcm), to_numpy([0.125])])
+    assert mixed.dtype == np.float32
+    np.testing.assert_array_equal(mixed, [-1, 0.25, 0.5, 0.125])
+    np.testing.assert_array_equal(resample_linear(pcm, 24000, 24000), mixed[:3])
+
+
+@pytest.mark.parametrize("container", [list, tuple, np.array])
+def test_encode_pcm(container):
+    audio = container([0.0, 0.5, -1.0, 1.2])
     pcm_bytes = encode_pcm(audio, 16000)
     assert isinstance(pcm_bytes, bytes)
     # Check expected int16 values (clamped to [-1, 1]): [0, 16383, -32767, 32767]

@@ -13,9 +13,6 @@ from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.sampling.sampling_params import SamplingParams
 from transformers import ProcessorMixin
 
-from sglang_omni.models.moss_tts.audio_tokenizer import (  # noqa: leading-underscore
-    _STREAMING_ROPE_CACHE_DURATION_SECONDS,
-)
 from sglang_omni.models.moss_tts.reference_encoder import MossReferenceEncoder
 from sglang_omni.models.moss_tts.request_builders import (
     derive_moss_tts_sampling_seed,
@@ -24,17 +21,19 @@ from sglang_omni.models.moss_tts.request_builders import (
 )
 from sglang_omni.models.moss_tts_local.payload_types import MossTTSLocalState
 from sglang_omni.models.moss_tts_local.request_builders import (
-    MOSS_STREAM_TRANSPORT_BATCH_FRAMES,
     build_generation_kwargs,
     build_moss_tts_local_stream_metadata,
+)
+from sglang_omni.models.moss_tts_moe.gpu_codes_buffer import (
+    MOSS_TTS_MOE_MAX_STREAMING_FRAMES,
+    BufferLease,
 )
 from sglang_omni.models.moss_tts_moe.prompt import build_moss_tts_moe_prompt
 from sglang_omni.models.moss_tts_moe.sglang_model import MossTTSMoESGLangModel
 from sglang_omni.proto import StagePayload
 from sglang_omni.scheduling.message import OutgoingMessage
+from sglang_omni.scheduling.streaming_vocoder import INITIAL_CODEC_CHUNK_FRAMES_PARAM
 from sglang_omni.scheduling.types import ARRequestData, RequestOutput
-
-MOSS_TTS_MOE_MAX_STREAMING_FRAMES = int(_STREAMING_ROPE_CACHE_DURATION_SECONDS * 12.5)
 
 
 @dataclass
@@ -53,6 +52,25 @@ class MoERequestData(ARRequestData):
     stream_metadata: dict[str, int | float | str | bool] | None = None
     stream_pending_codes: list[torch.Tensor] = field(default_factory=list)
     stream_first_batch_sent: bool = False
+    gpu_codes_lease: BufferLease | None = None
+    gpu_codes_attempted: bool = False
+
+
+def moe_stream_batch_frames(
+    stream_metadata: Mapping[str, int | float | str | bool],
+    stream_first_batch_sent: bool,
+    published_frames: int,
+) -> int:
+    initial_frames = int(stream_metadata.get(INITIAL_CODEC_CHUNK_FRAMES_PARAM, 4))
+    steady_frames = int(stream_metadata.get("stream_chunk_frames", 25))
+    if initial_frames <= 0:
+        return steady_frames
+    elif not stream_first_batch_sent:
+        return initial_frames
+    elif published_frames == initial_frames:
+        return int(stream_metadata.get("refill_chunk_frames", 10))
+    else:
+        return steady_frames
 
 
 class MoEStreamOutputBuilder:
@@ -67,8 +85,10 @@ class MoEStreamOutputBuilder:
         else:
             pass
         data.stream_pending_codes.append(data.output_codes[-1])
-        batch_frames = (
-            MOSS_STREAM_TRANSPORT_BATCH_FRAMES if data.stream_first_batch_sent else 1
+        batch_frames = moe_stream_batch_frames(
+            data.stream_metadata,
+            data.stream_first_batch_sent,
+            len(data.output_codes) - len(data.stream_pending_codes),
         )
         if len(data.stream_pending_codes) < batch_frames:
             return []
@@ -289,6 +309,9 @@ def build_prism_request(
     payload: StagePayload,
     *,
     model: MossTTSMoESGLangModel,
+    initial_chunk_frames: int = 4,
+    refill_chunk_frames: int | None = 10,
+    stream_chunk_frames: int = 25,
 ) -> MoERequestData:
     state = MossTTSLocalState.from_dict(payload.data)
     prompt = payload.data["prism_inputs"]
@@ -314,6 +337,17 @@ def build_prism_request(
     stream_metadata = build_moss_tts_local_stream_metadata(
         payload, n_vq=model_config.n_vq
     )
+    if stream_metadata is not None:
+        stream_metadata.setdefault(
+            INITIAL_CODEC_CHUNK_FRAMES_PARAM, initial_chunk_frames
+        )
+        stream_metadata["stream_chunk_frames"] = stream_chunk_frames
+        if refill_chunk_frames is not None:
+            stream_metadata["refill_chunk_frames"] = refill_chunk_frames
+        else:
+            pass
+    else:
+        pass
     if stream_metadata is not None and state.audio_prefix_frames:
         stream_metadata["audio_prefix_frames"] = state.audio_prefix_frames
     else:
@@ -345,11 +379,14 @@ def apply_prism_result(data: MoERequestData) -> StagePayload:
     else:
         pass
     state = data.state
-    state.audio_codes = torch.stack(data.output_codes).cpu()
-    if data.audio_prefix_codes is not None:
-        state.audio_codes = torch.cat((data.audio_prefix_codes, state.audio_codes))
+    if data.gpu_codes_lease is not None:
+        state.audio_codes = None
     else:
-        pass
+        state.audio_codes = torch.stack(data.output_codes).cpu()
+        if data.audio_prefix_codes is not None:
+            state.audio_codes = torch.cat((data.audio_prefix_codes, state.audio_codes))
+        else:
+            pass
     state.prompt_tokens = len(data.req.origin_input_ids)
     state.completion_tokens = len(data.output_codes)
     state.engine_time_s = time.perf_counter() - data.engine_start_s

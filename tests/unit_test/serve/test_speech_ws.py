@@ -1284,11 +1284,16 @@ async def wait_for_buffered_receive(session: SpeechWebSocketSession) -> None:
     ("sample_rate", "stream_audio"),
     [(8000, False), (44100, True)],
 )
+@pytest.mark.parametrize("pcm16", [False, True])
 def test_speech_websocket_resamples_audio_and_reports_output_rate(
-    sample_rate: int, stream_audio: bool
+    sample_rate: int, stream_audio: bool, pcm16: bool
 ) -> None:
     """WebSocket audio metadata and payload must use the requested rate in both modes."""
     audio = np.linspace(-0.5, 0.5, 24001, dtype=np.float32)
+    if pcm16:
+        audio = (audio * 32767).astype(np.int16)
+    else:
+        pass
     speech_client = FixedSpeechClient(audio)
     client = TestClient(create_app(speech_client, model_name="tts"))
     audio_bytes = bytearray()
@@ -1319,3 +1324,47 @@ def test_speech_websocket_resamples_audio_and_reports_output_rate(
     ).audio_bytes
     assert audio_bytes == expected_pcm
     assert len(audio_bytes) == round(audio.size * sample_rate / 24000) * 2
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("pcm16", [False, True])
+def test_speech_websocket_preserves_stereo(streaming: bool, pcm16: bool) -> None:
+    audio = np.stack([np.full(8, 0.25), np.full(8, -0.5)]).astype(np.float32)
+    if pcm16:
+        audio = (audio * 32767).astype(np.int16)
+
+    class StereoSpeechClient(StreamingSpeechClient):
+        speech = Client.speech
+
+        async def generate(
+            self, request: GenerateRequest, request_id: str
+        ) -> AsyncIterator[GenerateChunk]:
+            yield GenerateChunk(
+                request_id=request_id,
+                audio_data=audio,
+                sample_rate=48000,
+                finish_reason="stop",
+            )
+
+    with TestClient(create_app(StereoSpeechClient(), model_name="tts")) as client:
+        with client.websocket_connect("/v1/audio/speech/stream") as websocket:
+            websocket.send_json(
+                {
+                    "type": "session.config",
+                    "model": "tts",
+                    "voice": "default",
+                    "stream_audio": streaming,
+                    "response_format": "pcm",
+                    "speed": 2.0,
+                }
+            )
+            assert websocket.receive_json()["type"] == "session.configured"
+            websocket.send_json({"type": "input.text", "text": "Hello."})
+            start = websocket.receive_json()
+            pcm = websocket.receive_bytes()
+    assert start["sample_rate"] == 48000
+    assert start["channels"] == 2
+    np.testing.assert_array_equal(
+        np.frombuffer(pcm, dtype="<i2").reshape(-1, 2),
+        np.tile([8190, -16382] if pcm16 else [8191, -16383], (4, 1)),
+    )

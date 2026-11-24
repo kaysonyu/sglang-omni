@@ -410,6 +410,7 @@ def test_pipeline_registers_separate_architecture_with_decode_graphs(
     assert config.stage_factory_kwargs("vocoder") == {
         "codec_model_path": config.codec_model_path,
         "vocoder_cuda_graph": vocoder_cuda_graph,
+        "gpu_codes_handoff": config.use_gpu_codes_handoff(),
     }
 
 

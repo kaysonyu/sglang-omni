@@ -34,8 +34,9 @@ class CapturedVocoderGraph:
 class MossVocoderCudaGraphRunner:
     """Replay native streaming decode graphs keyed by batch and frame count.
 
-    Batch padding uses scratch state slots. Frame count is exact because frame
-    padding would advance causal decoder state and change the waveform.
+    ``B`` is the smallest graph bucket covering the active rows, and batch
+    padding uses scratch state slots. Per-row lengths keep frame padding out
+    of the persistent causal state and the emitted waveform.
     """
 
     def __init__(
@@ -71,6 +72,8 @@ class MossVocoderCudaGraphRunner:
         )  # noqa: leading-underscore  # private backing for a read-only configuration property
         self.graphs: dict[tuple[int, int], CapturedVocoderGraph] = {}
         self.pool: tuple[int, int] | None = None
+        self.reset_graph: torch.cuda.CUDAGraph | None = None
+        self.reset_slot_ids: torch.Tensor | None = None
         self.sealed: bool = False
 
         if self.real_state_capacity <= 0:
@@ -275,11 +278,29 @@ class MossVocoderCudaGraphRunner:
                         "using eager",
                         exc_info=True,
                     )
+            if self.graphs:
+                self.reset_slot_ids = self.capture_state_slots(1, device=self.device)
+                self.reset_graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(
+                    self.reset_graph, pool=self.pool, capture_error_mode="thread_local"
+                ):
+                    self.codec.reset_decoder_state_slots(self.reset_slot_ids)
+            else:
+                pass
         logger.info(
             f"MOSS-Audio-Tokenizer vocoder CUDA graphs sealed: "
             f"{len(self.graphs)}/{len(keys)} captured {self.capture_sizes}"
         )
         return self.capture_sizes
+
+    @torch.no_grad()
+    def reset_state_slots(self, state_slot_ids: torch.Tensor) -> None:
+        if self.reset_graph is not None and state_slot_ids.numel() == 1:
+            assert self.reset_slot_ids is not None
+            self.reset_slot_ids.copy_(state_slot_ids, non_blocking=True)
+            self.reset_graph.replay()
+        else:
+            self.codec.reset_decoder_state_slots(state_slot_ids)
 
     def captured_frames(self) -> list[int]:
         return sorted({frame_size for _, frame_size in self.graphs})
@@ -290,9 +311,13 @@ class MossVocoderCudaGraphRunner:
         codes: torch.Tensor,
         state_slot_ids: torch.Tensor,
         valid_rows: torch.Tensor | None = None,
+        codes_lengths: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Replay a captured native decode shape, or return None for eager."""
-        if not codes.is_cuda or torch.cuda.is_current_stream_capturing():
+        if (
+            codes.device.type not in ("cpu", "cuda")
+            or torch.cuda.is_current_stream_capturing()
+        ):
             return None
         else:
             pass
@@ -341,11 +366,29 @@ class MossVocoderCudaGraphRunner:
         else:
             pass
 
+        if actual_batch_size == batch_size and codes_lengths is not None:
+            if codes.device.type == "cpu":
+                codes = codes.pin_memory()
+                codes_lengths = codes_lengths.pin_memory()
+                state_slot_ids = state_slot_ids.pin_memory()
+                valid_rows = valid_rows.pin_memory()
+            else:
+                pass
+            entry.static_codes.copy_(codes, non_blocking=True)
+            entry.static_lengths.copy_(codes_lengths, non_blocking=True)
+            entry.static_state_slot_ids.copy_(state_slot_ids, non_blocking=True)
+            entry.static_valid_rows.copy_(valid_rows, non_blocking=True)
+            entry.graph.replay()
+            return entry.static_audio, entry.static_audio_lengths
+        else:
+            pass
         entry.static_codes.zero_()
         entry.static_codes[:, :actual_batch_size, :].copy_(codes, non_blocking=True)
         entry.static_lengths.zero_()
         entry.static_lengths[:actual_batch_size].copy_(
             valid_rows.to(dtype=torch.long) * frame_size
+            if codes_lengths is None
+            else codes_lengths
         )
         entry.static_state_slot_ids.copy_(entry.capture_state_slot_ids)
         entry.static_state_slot_ids[:actual_batch_size].copy_(

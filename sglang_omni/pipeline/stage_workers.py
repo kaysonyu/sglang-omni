@@ -20,6 +20,7 @@ from multiprocessing.process import BaseProcess
 from multiprocessing.queues import Queue
 from multiprocessing.sharedctypes import Synchronized
 from multiprocessing.synchronize import Event
+from pathlib import Path
 from typing import Literal, Sequence
 
 import torch
@@ -1316,7 +1317,14 @@ def construct_scheduler(
     factory_args = resolve_factory_signature_args(
         factory,
         factory_args,
-        defaults=spec.factory_arg_defaults,
+        defaults={
+            **spec.factory_arg_defaults,
+            "ipc_directory": (
+                str(Path(spec.recv_endpoint.removeprefix("ipc://")).parent)
+                if spec.recv_endpoint.startswith("ipc://")
+                else None
+            ),
+        },
         require_gpu_id=spec.require_factory_gpu_id,
         stage_name=spec.stage_name,
     )

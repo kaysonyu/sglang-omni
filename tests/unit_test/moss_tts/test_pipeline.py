@@ -721,6 +721,7 @@ def test_moss_tts_preprocessing_loads_separate_codec(
         number_channels=1,
         device="cpu",
         model=SimpleNamespace(encoder_dtype=torch.float32),
+        should_normalize_loudness=True,
     )
     loaded: list[tuple[str, str, torch.dtype | None]] = []
 
@@ -779,6 +780,7 @@ def test_moss_tts_preprocessing_uses_placement_gpu_id(
         number_channels=1,
         device="cpu",
         model=SimpleNamespace(encoder_dtype=torch.float32),
+        should_normalize_loudness=True,
     )
     loaded: list[tuple[str, str, torch.dtype | None]] = []
 
@@ -854,6 +856,7 @@ def test_moss_tts_preprocessing_reference_cache_toggles(
         number_channels=1,
         device="cpu",
         model=SimpleNamespace(encoder_dtype=torch.float32),
+        should_normalize_loudness=True,
     )
     monkeypatch.setattr(stages, "load_moss_processor", lambda model_path: processor)
     monkeypatch.setattr(stages, "load_moss_audio_encoder", lambda *a, **k: encoder)

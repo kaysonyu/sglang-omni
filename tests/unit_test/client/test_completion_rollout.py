@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from typing import Any
 
+import numpy as np
 import pytest
 
 from sglang_omni.client import Client
@@ -103,6 +105,32 @@ def test_speech_preserves_reason_provenance_through_typed_and_serialized_results
             )
         )
         assert result.finish_reason == (finish_reason or "unknown")
+
+
+@pytest.mark.parametrize("method", ["speech", "completion"])
+def test_mixed_float_and_pcm16_chunks_keep_their_levels(monkeypatch, method):
+    client = Client(SubmitStubCoordinator(None))
+
+    async def generate(request, *, request_id):
+        for samples in (
+            np.array([8192, -16384], dtype=np.int16),
+            np.array([0.125], dtype=np.float32),
+        ):
+            yield GenerateChunk(
+                request_id=request_id, audio_data=samples, sample_rate=48000
+            )
+
+    monkeypatch.setattr(client, "generate", generate)
+    request = GenerateRequest(prompt="hello")
+    if method == "speech":
+        out = asyncio.run(client.speech(request, request_id="r", response_format="pcm"))
+        pcm = out.audio_bytes
+    else:
+        out = asyncio.run(
+            client.completion(request, request_id="r", audio_format="pcm")
+        )
+        pcm = base64.b64decode(out.audio.data)
+    np.testing.assert_array_equal(np.frombuffer(pcm, dtype="<i2"), [8191, -16383, 4095])
 
 
 def test_completion_surfaces_omni_rollout() -> None:

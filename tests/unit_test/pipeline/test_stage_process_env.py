@@ -713,6 +713,23 @@ def test_scheduler_applies_child_defaults_without_overriding_explicit_args(
     assert seen_gpu_ids == [3]
 
 
+@pytest.mark.parametrize(
+    "endpoint,expected",
+    [("ipc:///tmp/run-a/stage.sock", "/tmp/run-a"), ("tcp://127.0.0.1:9000", None)],
+)
+def test_scheduler_passes_runtime_ipc_directory_to_declared_factory(
+    monkeypatch, endpoint, expected
+):
+    def factory(*, ipc_directory: str | None) -> str | None:
+        return ipc_directory
+
+    monkeypatch.setattr(stage_workers, "import_string", lambda path: factory)
+    spec = StageLaunchConfig(
+        stage_name="vocoder", factory="test.factory", recv_endpoint=endpoint
+    )
+    assert stage_workers.construct_scheduler(spec, None, RecordingLog()) == expected
+
+
 def test_scheduler_rejects_replica_device_factory_without_gpu_id() -> None:
     spec = StageLaunchConfig(
         stage_name="legacy@r0",
