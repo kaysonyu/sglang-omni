@@ -118,6 +118,10 @@ def create_sglang_tts_engine_executor(
     refill_chunk_frames: int | None = 10,
     stream_chunk_frames: int = 25,
     enable_async_decode: bool = True,
+    tp_rank: int = 0,
+    tp_size: int = 1,
+    nccl_port: int | None = None,
+    ep_size: int | None = None,
 ) -> OmniScheduler:
     return MossTTSMoEEngineBuilder(
         total_gpu_memory_fraction=total_gpu_memory_fraction,
@@ -130,6 +134,10 @@ def create_sglang_tts_engine_executor(
         refill_chunk_frames=refill_chunk_frames,
         stream_chunk_frames=stream_chunk_frames,
         enable_async_decode=enable_async_decode,
+        tp_rank=tp_rank,
+        tp_size=tp_size,
+        nccl_port=nccl_port,
+        ep_size=ep_size,
     ).build(
         model_path,
         device=device,

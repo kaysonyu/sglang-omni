@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import multiprocessing
+import os
 from collections.abc import Mapping
 from typing import TypedDict
 
@@ -541,15 +542,26 @@ class NcclPortAllocator:
     """Allocate unique NCCL ports for per-stage TP groups.
 
     Claims are exclusive across processes, so two servers started together
-    do not pick the same port.
+    do not pick the same port. SGLANG_OMNI_NCCL_PORT_BASE selects a separate
+    range when other applications do not participate in these claims.
     """
 
-    def __init__(self, base_port: int = NCCL_PORT_BASE) -> None:
+    def __init__(self, base_port: int | None = None) -> None:
+        if base_port is None:
+            base_port = int(
+                os.environ.get("SGLANG_OMNI_NCCL_PORT_BASE", str(NCCL_PORT_BASE))
+            )
+        else:
+            pass
+        if not 1 <= base_port <= 65535:
+            raise ValueError("NCCL port base must be between 1 and 65535")
+        else:
+            pass
         self.next = base_port
 
     def allocate(self) -> int:
         """Return an available port and advance past it."""
-        port = claim_tcp_port(self.next, NCCL_PORT_SPAN)
+        port = claim_tcp_port(self.next, min(NCCL_PORT_SPAN, 65536 - self.next))
         self.next = port + 1
         return port
 

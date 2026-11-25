@@ -25,6 +25,7 @@ class MossTTSMoESparseBlock(nn.Module):
             intermediate_size=config.prism_moe_ffn_hidden_size,
             layer_id=layer_id,
             apply_router_weight_on_input=False,
+            reduce_results=True,
             use_weight_loader_fused=True,
             prefix=f"transformer.layers.{layer_id}.mlp.experts",
         )
@@ -42,9 +43,14 @@ class MossTTSMoESparseBlock(nn.Module):
         routing = StandardTopKOutput(
             torch.softmax(scores, dim=-1), indices.to(torch.int32), router_logits
         )
+        shared_output = (
+            self.shared_expert(hidden_states)
+            if self.shared_expert is not None
+            else None
+        )
         output = self.experts(hidden_states, routing)
-        if self.shared_expert is not None:
-            output = output + self.shared_expert(hidden_states)
+        if shared_output is not None:
+            output = output + shared_output
         else:
             pass
         return output

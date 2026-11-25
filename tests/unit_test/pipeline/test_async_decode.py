@@ -1354,6 +1354,8 @@ def scaffold_resolve_before_prefill(
     events: list[str], *, async_pending: PendingDecode | None
 ) -> OmniScheduler:
     s = scaffold_async_loop(async_pending=async_pending)
+    s.tp_size = 1
+    s.synchronize_prefill_coalescing = False
     s.async_decode_resolve_before_prefill = True
     s.dllm_config = None
     s._prefill_decode_interval_remaining = (

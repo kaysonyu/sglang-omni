@@ -169,6 +169,10 @@ def preprocess_prism_payload(
     params = payload.request.params or {}
     tts_params = (payload.request.metadata or {}).get("tts_params") or {}
     generation = build_generation_kwargs(params, tts_params=tts_params)
+    if generation.get("seed") is None:
+        generation["seed"] = new_moss_tts_sampling_seed()
+    else:
+        pass
     for name in ("audio_temperature", "audio_top_p", "audio_repetition_penalty"):
         if not math.isfinite(generation[name]):
             raise ValueError(f"Invalid MOSS-TTS MoE input: {name} must be finite")

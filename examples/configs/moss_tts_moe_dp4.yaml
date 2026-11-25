@@ -1,0 +1,23 @@
+config_cls: MossTTSMoEPipelineConfig
+# Supply the checkpoint directory with --model-path.
+# Four complete pipelines target 64 concurrent clients.
+model_path: MOSS-TTS-MoE
+stages:
+  tts_engine:
+    engine:
+      max_running_requests: 16
+      cuda_graph_max_bs: 16
+      max_total_tokens: 131072
+  vocoder:
+    factory:
+      stream_slots: 16
+processes:
+  preprocessing:
+    num_replicas: 4
+    replica_devices: [0, 1, 2, 3]
+  pipeline:
+    num_replicas: 4
+    replica_devices: [0, 1, 2, 3]
+  vocoder:
+    num_replicas: 4
+    replica_devices: [0, 1, 2, 3]

@@ -33,7 +33,7 @@ from sglang_omni.models.moss_tts_moe.request_builders import (
     MoEStreamOutputBuilder,
     moe_stream_batch_frames,
 )
-from sglang_omni.scheduling.message import OutgoingMessage
+from sglang_omni.scheduling.message import IncomingMessage, OutgoingMessage
 from sglang_omni.scheduling.omni_scheduler import OmniScheduler
 from sglang_omni.scheduling.sglang_backend.output_processor import SGLangOutputProcessor
 from sglang_omni.scheduling.types import (
@@ -269,6 +269,17 @@ class GpuCodesOutputBuilder(MoEStreamOutputBuilder):
 class MoEScheduler(OmniScheduler[MoERequestData]):
     reuse_decode_snapshot = True
     fused_row_updates = False
+
+    def stop(self) -> None:
+        """Let the leader stop every TP loop through the same control broadcast."""
+        if self.tp_size > 1 and self.scheduler_thread_id is not None:
+            if self.is_entry_rank:
+                self.inbox.put(IncomingMessage(request_id="", type="stop"))
+            else:
+                pass
+            return
+        else:
+            super().stop()
 
     def emit_stream_output(
         self,

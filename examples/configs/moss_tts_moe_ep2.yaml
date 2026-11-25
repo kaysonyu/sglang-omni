@@ -1,0 +1,14 @@
+config_cls: MossTTSMoEPipelineConfig
+# Supply the checkpoint directory with --model-path.
+model_path: MOSS-TTS-MoE
+stages:
+  preprocessing:
+    gpu: 1
+  tts_engine:
+    gpu: [0, 1]
+    tp_size: 2
+    engine:
+      ep_size: 2
+      max_total_tokens: 131072
+  vocoder:
+    gpu: 0

@@ -8,9 +8,33 @@ from pathlib import Path
 import pytest
 import torch
 from safetensors import safe_open
+from sglang.srt.layers.moe.topk import StandardTopKOutput
+from torch import nn
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
 from sglang_omni.models.moss_tts_moe.engine_builder import MossTTSMoEEngineBuilder
+from sglang_omni.models.moss_tts_moe.moe import MossTTSMoESparseBlock
+
+
+def test_shared_expert_keeps_the_input_before_inplace_routed_experts() -> None:
+    """The routed runner may overwrite the activation needed by the shared expert."""
+
+    class InplaceExperts(nn.Module):
+        def forward(
+            self, hidden_states: torch.Tensor, routing: StandardTopKOutput
+        ) -> torch.Tensor:
+            return hidden_states.fill_(3)
+
+    block = MossTTSMoESparseBlock.__new__(MossTTSMoESparseBlock)
+    nn.Module.__init__(block)
+    block.top_k = 1
+    block.gate = nn.Linear(2, 2, bias=False)
+    block.shared_expert = nn.Linear(2, 2, bias=False)
+    block.shared_expert.weight.data.copy_(torch.eye(2))
+    block.experts = InplaceExperts()
+    torch.testing.assert_close(
+        block(torch.tensor([[1.0, 2.0]])), torch.tensor([[4.0, 5.0]]), rtol=0, atol=0
+    )
 
 
 @pytest.mark.accelerator

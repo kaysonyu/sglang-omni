@@ -3,6 +3,7 @@
 
 import os
 from types import SimpleNamespace
+from unittest import mock
 from unittest.mock import Mock
 
 import pytest
@@ -196,6 +197,33 @@ def native_prism_processor() -> ProcessorMixin:
             audio_tokenizer=None,
             model_config=config,
         )
+
+
+def test_unseeded_request_is_seeded_before_rank_fanout(
+    native_prism_processor: ProcessorMixin,
+) -> None:
+    """Independent rank builders must consume the same preprocessing-owned seed."""
+    payload = preprocess_prism_payload(
+        StagePayload(
+            request_id="unseeded",
+            data={},
+            request=OmniRequest(
+                inputs="Hello from every rank.", params={"max_new_tokens": 8}
+            ),
+        ),
+        processor=native_prism_processor,
+        reference_encoder=None,
+    )
+    seed = payload.data["generation_kwargs"]["seed"]
+    assert isinstance(seed, int)
+    model = SimpleNamespace(config=native_prism_processor.model_config)
+    with mock.patch(
+        "sglang_omni.models.moss_tts_moe.request_builders.new_moss_tts_sampling_seed",
+        side_effect=AssertionError("Rank generated a new seed"),
+    ):
+        leader = build_prism_request(payload, model=model)
+        follower = build_prism_request(payload, model=model)
+    assert leader.sampling_seed == follower.sampling_seed
 
 
 @pytest.mark.parametrize("kind", ["plain", "attributes", "local", "sing", "asmr"])

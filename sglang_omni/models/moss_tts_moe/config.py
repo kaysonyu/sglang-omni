@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Single-GPU MOSS-TTS MoE pipeline configuration."""
+"""MOSS-TTS MoE pipeline placement and transport configuration."""
 
 from __future__ import annotations
 
@@ -95,6 +95,15 @@ class MossTTSMoEPipelineConfig(PipelineConfig):
         default_factory=lambda: {"OMP_NUM_THREADS": "4"}
     )
 
+    def resolved_stage_env_defaults(self, stage_name: str) -> dict[str, str]:
+        defaults = super().resolved_stage_env_defaults(stage_name)
+        if stage_name == "tts_engine" and self.stage_named(stage_name).tp_size > 1:
+            # note (Zhang Yiyang): Symmetric all-reduce needs consistent device ordinals across ranks.
+            defaults.setdefault("SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS", "false")
+        else:
+            pass
+        return defaults
+
     def stage_factory_kwargs(
         self, stage_name: str
     ) -> dict[str, str | int | bool | None]:
@@ -122,12 +131,16 @@ class MossTTSMoEPipelineConfig(PipelineConfig):
 
     def use_gpu_codes_handoff(self) -> bool:
         placement = self.gpu_placement
+        engine_devices = placement.get("tts_engine")
+        leader_device = (
+            engine_devices[0] if isinstance(engine_devices, list) else engine_devices
+        )
         return (
             self.gpu_codes_handoff
             and sys.platform == "linux"
             and platform.machine() == "x86_64"
-            and isinstance(placement.get("tts_engine"), int)
-            and placement.get("tts_engine") == placement.get("vocoder")
+            and isinstance(leader_device, int)
+            and leader_device == placement.get("vocoder")
             and all(
                 process.num_replicas == 1 and process.replica_devices is None
                 for process in self.processes.values()
@@ -140,4 +153,24 @@ class MossTTSMoEPipelineConfig(PipelineConfig):
 
 EntryClass = MossTTSMoEPipelineConfig
 
-Variants = {"default": MossTTSMoEPipelineConfig, "colocated": MossTTSMoEPipelineConfig}
+
+def split_stages() -> list[StageConfig]:
+    placement = stages()
+    preprocessing, engine, vocoder = placement
+    preprocessing.gpu = 1
+    preprocessing.gpu_memory_fraction = 0.22
+    engine.gpu_memory_fraction = 0.88
+    vocoder.gpu = 1
+    vocoder.gpu_memory_fraction = 0.70
+    return placement
+
+
+class MossTTSMoESplitPipelineConfig(MossTTSMoEPipelineConfig):
+    stages: list[StageConfig] = Field(default_factory=split_stages)
+
+
+Variants = {
+    "default": MossTTSMoEPipelineConfig,
+    "colocated": MossTTSMoEPipelineConfig,
+    "split": MossTTSMoESplitPipelineConfig,
+}

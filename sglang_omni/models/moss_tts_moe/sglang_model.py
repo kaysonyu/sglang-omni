@@ -22,6 +22,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3 import Qwen3Attention, Qwen3MLP
+from sglang.srt.runtime_context import get_parallel
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -171,6 +172,7 @@ class MoEDecoderLayer(nn.Module):
                 rms_norm_eps=config.rms_norm_eps,
                 attention_bias=config.attention_bias,
             )
+            self.self_attn.o_proj.reduce_results = True
         else:
             pass
 
@@ -232,6 +234,21 @@ class MossTTSMoESGLangModel(nn.Module):
         super().__init__()
         if quant_config is not None:
             raise ValueError("MOSS-TTS MoE does not support quantized weights yet")
+        else:
+            pass
+        tensor_parallel_size = get_parallel().tp_size
+        language = config.language_config
+        partition_dimensions = (
+            language.num_attention_heads,
+            language.num_key_value_heads,
+            language.intermediate_size,
+            config.prism_moe_ffn_hidden_size,
+            config.prism_moe_num_experts,
+        )
+        if tensor_parallel_size not in (1, 2, 4) or any(
+            dimension % tensor_parallel_size for dimension in partition_dimensions
+        ):
+            raise ValueError("MOSS-TTS MoE dimensions must divide the TP=1,2,4 ranks")
         else:
             pass
         self.config = config
@@ -538,7 +555,38 @@ class MossTTSMoESGLangModel(nn.Module):
             target, shard = mapping[name]
             param = params[target]
             if shard in ("w13", "w2"):
-                param.weight_loader(param, weight, f"{name}.weight", shard_id=shard)
+                experts = self.get_submodule(target.rsplit(".", 1)[0])
+                if experts.moe_tp_size == 1 and experts.moe_ep_size == 1:
+                    param.weight_loader(param, weight, f"{name}.weight", shard_id=shard)
+                else:
+                    hidden_size = self.config.language_config.hidden_size
+                    expert_width = self.config.prism_moe_ffn_hidden_size
+                    expected_shape = (
+                        self.config.prism_moe_num_experts,
+                        2 * expert_width if shard == "w13" else hidden_size,
+                        hidden_size if shard == "w13" else expert_width,
+                    )
+                    if tuple(weight.shape) != expected_shape:
+                        raise ValueError(
+                            f"Invalid checkpoint tensor shape for {name}: {weight.shape}, expected {expected_shape}"
+                        )
+                    else:
+                        pass
+                    # note (Zhang Yiyang): The fused checkpoint loader does not split gate/up halves or select rank-local experts.
+                    for expert_index, expert_weight in enumerate(weight.unbind(0)):
+                        projections = (
+                            zip(("w1", "w3"), expert_weight.chunk(2, dim=0))
+                            if shard == "w13"
+                            else (("w2", expert_weight),)
+                        )
+                        for projection, projection_weight in projections:
+                            experts.weight_loader(
+                                param,
+                                projection_weight,
+                                f"{name}.weight",
+                                shard_id=projection,
+                                expert_id=expert_index,
+                            )
             elif shard is not None:
                 param.weight_loader(param, weight, shard)
             elif name == "stop_head.weight" or name.endswith(".mlp.gate.weight"):

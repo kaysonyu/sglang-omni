@@ -90,6 +90,7 @@ class SchedulerExtras(TypedDict, Generic[RequestDataT], total=False):
     prefill_coalesce_wait_ms: float
     prefill_coalesce_notice_anchor: bool
     prefill_coalesce_notice_wait_ms: float
+    synchronize_prefill_coalescing: bool
     prefill_coalesce_when_idle: bool
     prefill_coalesce_requires_pending_builds: bool
     prefill_coalesce_after_builds_during_decode: bool

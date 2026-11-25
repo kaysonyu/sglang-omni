@@ -46,6 +46,7 @@ from sglang_omni.models.moss_tts_moe.sglang_model import (
     MossTTSMoESGLangModel,
 )
 from sglang_omni.proto import StagePayload
+from sglang_omni.scheduling.bootstrap import InfrastructureOptions
 from sglang_omni.scheduling.engine_factory import SchedulerExtras, TtsEngineBuilder
 from sglang_omni.scheduling.generation_batch_policy import get_decode_cuda_graph_bs
 from sglang_omni.scheduling.sglang_backend.output_processor import SGLangOutputProcessor
@@ -127,6 +128,10 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
         refill_chunk_frames: int | None = 10,
         stream_chunk_frames: int = 25,
         enable_async_decode: bool = True,
+        tp_rank: int = 0,
+        tp_size: int = 1,
+        nccl_port: int | None = None,
+        ep_size: int | None = None,
     ) -> None:
         super().__init__(total_gpu_memory_fraction=total_gpu_memory_fraction)
         self.gpu_codes_root = gpu_codes_root
@@ -134,6 +139,22 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
         self.initial_chunk_frames = initial_chunk_frames
         self.refill_chunk_frames = refill_chunk_frames
         self.stream_chunk_frames = stream_chunk_frames
+        self.tp_rank = tp_rank
+        self.tp_size = tp_size
+        self.nccl_port = nccl_port
+        self.ep_size = ep_size
+
+    def infra_kwargs(self) -> InfrastructureOptions:
+        return {
+            **super().infra_kwargs(),
+            "tp_rank": self.tp_rank,
+            "nccl_port": self.nccl_port,
+        }
+
+    def adjust_overrides(self, overrides: dict[str, object]) -> None:
+        super().adjust_overrides(overrides)
+        overrides.setdefault("tp_size", self.tp_size)
+        overrides.setdefault("ep_size", self.ep_size or 1)
 
     def generation_defaults(self, *, dtype: str) -> dict[str, str | int | bool]:
         return {
@@ -145,8 +166,18 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
     def validate_before_infrastructure(self, server_args: ServerArgs) -> None:
         TtsEngineBuilder.validate_before_infrastructure(self, server_args)
         engine_config = resolved_view(server_args)
-        if engine_config.tp_size != 1 or engine_config.pp_size != 1:
-            raise ValueError("MOSS-TTS MoE currently requires TP=1 and PP=1")
+        if (
+            engine_config.tp_size not in (1, 2, 4)
+            or engine_config.tp_size != self.tp_size
+            or engine_config.pp_size != 1
+            or engine_config.dp_size != 1
+            or engine_config.ep_size not in (1, self.tp_size)
+            or engine_config.enable_dp_attention
+            or not 0 <= self.tp_rank < self.tp_size
+        ):
+            raise ValueError(
+                "MOSS-TTS MoE requires stage TP=1,2,4, EP=1 or TP, PP=DP=1 and tensor-parallel attention"
+            )
         else:
             pass
         if (
@@ -179,6 +210,7 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
     ) -> MossTTSMoEModelRunner:
         if (
             self.gpu_codes_root is not None
+            and self.tp_rank == 0
             and model_worker.model_runner.model.device.type == "cuda"
         ):
             return GpuCodesRunner(model_worker, output_proc, self.gpu_codes_root)
@@ -332,6 +364,7 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
             "prefill_coalesce_wait_ms": 32.0,
             "prefill_coalesce_notice_anchor": True,
             "prefill_coalesce_notice_wait_ms": 12.0,
+            "synchronize_prefill_coalescing": self.tp_size > 1,
             "stream_output_builder": MoEStreamOutputBuilder(),
         }
 

@@ -1,0 +1,17 @@
+config_cls: MossTTSMoEPipelineConfig
+# Supply the checkpoint directory with --model-path.
+model_path: MOSS-TTS-MoE
+stages:
+  tts_engine:
+    engine:
+      max_total_tokens: 131072
+processes:
+  preprocessing:
+    num_replicas: 2
+    replica_devices: [0, 1]
+  pipeline:
+    num_replicas: 2
+    replica_devices: [0, 1]
+  vocoder:
+    num_replicas: 2
+    replica_devices: [0, 1]

@@ -41,6 +41,9 @@ class StubScheduler:
     """The attribute surface get_new_batch_prefill touches."""
 
     enable_plain_fallback = False
+    tp_size = 1
+    synchronize_prefill_coalescing = False
+    local_prefill_coalesce_holds = OmniScheduler.local_prefill_coalesce_holds
     get_coalesced_batch_prefill = OmniScheduler.get_coalesced_batch_prefill
     prefill_coalesce_notice_anchor = False
     release_coalesced_prefill = OmniScheduler.release_coalesced_prefill
@@ -88,6 +91,36 @@ class StubScheduler:
         # unwrap it so the assertions below stay about the gate decision.
         plan = OmniScheduler.get_new_batch_prefill(self, self.running_batch)
         return plan.batch_to_run
+
+
+@pytest.mark.parametrize("now_seconds, expected", [(100.01, True), (100.08, False)])
+def test_tp_coalescing_uses_only_the_leaders_deadline(
+    monkeypatch: pytest.MonkeyPatch, now_seconds: float, expected: bool
+) -> None:
+    """A follower clock crossing the deadline must not change collective order."""
+    leader = StubScheduler(coalesce_requests=8)
+    follower = StubScheduler(coalesce_requests=8)
+    for rank, scheduler in enumerate((leader, follower)):
+        scheduler.tp_size = 2
+        scheduler.synchronize_prefill_coalescing = True
+        scheduler.is_entry_rank = rank == 0
+        scheduler.tp_group = SimpleNamespace(rank=rank, ranks=[0, 1])
+        scheduler.tp_cpu_group = SimpleNamespace()
+    decisions: list[bool] = []
+
+    def broadcast(values, rank, group, src):
+        if rank == 0:
+            decisions.extend(values)
+        return decisions
+
+    monkeypatch.setattr(omni_scheduler, "broadcast_pyobj", broadcast)
+    follower.local_prefill_coalesce_holds = mock.Mock(
+        side_effect=AssertionError("Follower evaluated a local deadline")
+    )
+    waiting = [make_req(100.0)]
+    assert leader.prefill_coalesce_holds(waiting, now_seconds) is expected
+    assert follower.prefill_coalesce_holds(waiting, now_seconds + 60) is expected
+    follower.local_prefill_coalesce_holds.assert_not_called()
 
 
 @pytest.fixture()

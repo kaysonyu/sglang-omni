@@ -411,6 +411,7 @@ class OmniScheduler(Generic[RequestDataT]):
         prefill_coalesce_after_builds_during_decode: bool = False,
         prefill_coalesce_notice_anchor: bool = False,
         prefill_coalesce_notice_wait_ms: float = 0.0,
+        synchronize_prefill_coalescing: bool = False,
         request_build_max_workers: int = 1,
         request_build_max_pending: int | None = None,
         early_request_builds: bool = False,
@@ -549,7 +550,12 @@ class OmniScheduler(Generic[RequestDataT]):
         # (FactoryArgs); only the TP interaction is this scheduler's call.
         requests = int(prefill_coalesce_requests)
         wait_ms = float(prefill_coalesce_wait_ms)
-        if requests > 1 and int(get_parallel().tp_size) > 1:
+        self.synchronize_prefill_coalescing = synchronize_prefill_coalescing
+        if (
+            requests > 1
+            and int(get_parallel().tp_size) > 1
+            and not synchronize_prefill_coalescing
+        ):
             logger.warning(
                 "Prefill admission coalescing is disabled for "
                 f"tp_size={get_parallel().tp_size}: the wait deadline reads each "
@@ -2884,6 +2890,22 @@ class OmniScheduler(Generic[RequestDataT]):
             return waiting
 
     def prefill_coalesce_holds(self, waiting: list[Req], now_s: float) -> bool:
+        if self.tp_size > 1 and self.synchronize_prefill_coalescing:
+            decision = (
+                [self.local_prefill_coalesce_holds(waiting, now_s)]
+                if self.is_entry_rank
+                else []
+            )
+            return broadcast_pyobj(
+                decision,
+                self.tp_group.rank,
+                self.tp_cpu_group,
+                src=self.tp_group.ranks[0],
+            )[0]
+        else:
+            return self.local_prefill_coalesce_holds(waiting, now_s)
+
+    def local_prefill_coalesce_holds(self, waiting: list[Req], now_s: float) -> bool:
         enqueue_times_s = [
             getattr(
                 req, "_coalesce_enqueue_t", None

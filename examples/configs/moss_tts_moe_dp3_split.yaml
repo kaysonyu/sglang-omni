@@ -1,0 +1,24 @@
+config_cls: MossTTSMoEPipelineConfig
+# Supply the checkpoint directory with --model-path.
+# Three AR replicas and one shared codec GPU target 128 concurrent clients.
+model_path: MOSS-TTS-MoE
+stages:
+  preprocessing:
+    gpu: 3
+    gpu_memory_fraction: 0.22
+  tts_engine:
+    gpu: 0
+    gpu_memory_fraction: 0.88
+    engine:
+      max_running_requests: 43
+      cuda_graph_max_bs: 43
+      max_total_tokens: 131072
+  vocoder:
+    gpu: 3
+    gpu_memory_fraction: 0.70
+    factory:
+      stream_slots: 128
+processes:
+  pipeline:
+    num_replicas: 3
+    replica_devices: [0, 1, 2]

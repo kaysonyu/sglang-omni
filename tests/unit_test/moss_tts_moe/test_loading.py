@@ -2,6 +2,7 @@
 """Checkpoint detection and complete tensor consumption contracts."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -63,6 +64,8 @@ def test_loader_requires_complete_mapping_and_expert_weight_suffix():
     model.transformer.layers[0].mlp = block
     block.gate = nn.Linear(2, 2, bias=False, dtype=torch.float32)
     block.experts = nn.Module()
+    block.experts.moe_tp_size = 1
+    block.experts.moe_ep_size = 1
     block.experts.w13_weight = nn.Parameter(torch.zeros(2, 4, 2, dtype=torch.bfloat16))
     block.experts.w2_weight = nn.Parameter(torch.zeros(2, 2, 2, dtype=torch.bfloat16))
     loaded = []
@@ -106,3 +109,27 @@ def test_loader_requires_complete_mapping_and_expert_weight_suffix():
         model.load_weights([("unknown.weight", torch.ones(1))])
     with pytest.raises(ValueError, match="Duplicate checkpoint tensor"):
         model.load_weights(list(weights.items()) * 2)
+
+
+@pytest.mark.parametrize("shape", [(1, 4, 2), (2, 3, 2), (2, 4, 3)])
+def test_parallel_loader_rejects_incomplete_expert_arrays(shape):
+    """A rank-local loader must not silently leave an expert or projection uninitialized."""
+    model = MossTTSMoESGLangModel.__new__(MossTTSMoESGLangModel)
+    nn.Module.__init__(model)
+    model.config = SimpleNamespace(
+        language_config=SimpleNamespace(hidden_size=2),
+        prism_moe_num_experts=2,
+        prism_moe_ffn_hidden_size=2,
+    )
+    model.transformer = nn.Module()
+    model.transformer.layers = nn.ModuleList([nn.Module()])
+    block = nn.Module()
+    model.transformer.layers[0].mlp = block
+    block.experts = nn.Module()
+    block.experts.moe_tp_size = 1
+    block.experts.moe_ep_size = 2
+    block.experts.w13_weight = nn.Parameter(torch.zeros(1, 4, 2))
+    with pytest.raises(ValueError, match="Invalid checkpoint tensor shape"):
+        model.load_weights(
+            [("transformer.layers.0.mlp.experts.gate_up_proj", torch.zeros(shape))]
+        )

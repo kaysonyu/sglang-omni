@@ -433,6 +433,9 @@ def test_unsupported_engine_modes_fail_before_loading(
     config = SimpleNamespace(
         tp_size=1,
         pp_size=1,
+        dp_size=1,
+        ep_size=1,
+        enable_dp_attention=False,
         disable_radix_cache=True,
         chunked_prefill_size=-1,
         enable_torch_compile=False,
