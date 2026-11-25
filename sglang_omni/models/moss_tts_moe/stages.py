@@ -24,7 +24,9 @@ from sglang_omni.models.moss_tts_local.streaming_vocoder import (
 )
 from sglang_omni.models.moss_tts_moe.engine_builder import MossTTSMoEEngineBuilder
 from sglang_omni.models.moss_tts_moe.gpu_codes_vocoder import GpuCodesVocoder
+from sglang_omni.models.moss_tts_moe.reference_warmup import warm_reference_encoder
 from sglang_omni.models.moss_tts_moe.request_builders import preprocess_prism_payload
+from sglang_omni.scheduling.message import OutgoingMessage
 from sglang_omni.scheduling.omni_scheduler import OmniScheduler
 from sglang_omni.scheduling.simple_scheduler import SimpleScheduler
 from sglang_omni.utils.device import resolve_concrete_device
@@ -60,8 +62,9 @@ def create_preprocessing_executor(
         device=device,
         compute_dtype=torch.bfloat16,
         attention_backend="auto",
+        should_normalize_loudness=False,
     )
-    encoder.should_normalize_loudness = False
+    encoder.enable_fused_encoder_norms()
     reference = MossReferenceEncoder(
         encoder,
         codec_model_path=codec_model_path,
@@ -72,13 +75,31 @@ def create_preprocessing_executor(
         cache_enabled=True,
         max_bytes=64 * 1024 * 1024,
     )
-    return SimpleScheduler(
+
+    try:
+        warm_reference_encoder(reference)
+    except BaseException:
+        reference.close()
+        raise
+
+    def notify_prefill_intent(request_id: str) -> None:
+        scheduler.outbox.put(
+            OutgoingMessage(
+                request_id=request_id, type="prefill_notice", target="tts_engine"
+            )
+        )
+
+    scheduler = SimpleScheduler(
         partial(
-            preprocess_prism_payload, processor=processor, reference_encoder=reference
+            preprocess_prism_payload,
+            processor=processor,
+            reference_encoder=reference,
+            notify_prefill_intent=notify_prefill_intent,
         ),
         max_concurrency=max_concurrency,
         shutdown_callback=reference.close,
     )
+    return scheduler
 
 
 def create_sglang_tts_engine_executor(
@@ -96,6 +117,7 @@ def create_sglang_tts_engine_executor(
     initial_chunk_frames: int = 4,
     refill_chunk_frames: int | None = 10,
     stream_chunk_frames: int = 25,
+    enable_async_decode: bool = True,
 ) -> OmniScheduler:
     return MossTTSMoEEngineBuilder(
         total_gpu_memory_fraction=total_gpu_memory_fraction,
@@ -107,6 +129,7 @@ def create_sglang_tts_engine_executor(
         initial_chunk_frames=initial_chunk_frames,
         refill_chunk_frames=refill_chunk_frames,
         stream_chunk_frames=stream_chunk_frames,
+        enable_async_decode=enable_async_decode,
     ).build(
         model_path,
         device=device,

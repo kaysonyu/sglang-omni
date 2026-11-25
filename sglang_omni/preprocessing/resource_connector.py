@@ -9,6 +9,7 @@ import ipaddress
 import logging
 import os
 import socket
+import threading
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -35,6 +36,7 @@ else:
 
 _M = TypeVar("_M")
 _MAX_HTTP_REDIRECTS = 5
+LOCAL_PATH_CACHE_MAX_ENTRIES = 1024
 
 # Global thread pool for CPU-bound tasks (decoding/resampling)
 global_thread_pool = ThreadPoolExecutor(
@@ -338,6 +340,8 @@ class MultiModalResourceConnector:
         """
         self.media_io_kwargs = media_io_kwargs or {}
         self.connection = connection
+        self.local_path_cache: dict[tuple[Path, int, int, int, int, int], Path] = {}
+        self.local_path_cache_lock = threading.Lock()
         allowed_local_media_path = allowed_local_media_path or os.environ.get(
             ALLOWED_LOCAL_MEDIA_PATH_ENV
         )
@@ -454,9 +458,47 @@ class MultiModalResourceConnector:
         configured. Existence and size checks are delegated to
         media_io.load_file.
         """
-        filepath = resolve_local_file(
-            path, allowed_local_media_path=self.allowed_local_media_path
-        )
+        if self.allowed_local_media_path is not None:
+            filepath = resolve_local_file(
+                path, allowed_local_media_path=self.allowed_local_media_path
+            )
+        else:
+            path = Path(path).expanduser().absolute()
+            try:
+                status = path.stat()
+            except OSError:
+                filepath = resolve_local_file(path, allowed_local_media_path=None)
+                return media_io.load_file(filepath)
+            cache_key = (
+                path,
+                status.st_dev,
+                status.st_ino,
+                status.st_size,
+                status.st_mtime_ns,
+                status.st_ctime_ns,
+            )
+            with self.local_path_cache_lock:
+                filepath = self.local_path_cache.get(cache_key)
+            if filepath is not None:
+                try:
+                    if not os.path.samestat(status, filepath.stat()):
+                        filepath = None
+                    else:
+                        pass
+                except OSError:
+                    filepath = None
+            else:
+                pass
+            if filepath is None:
+                filepath = resolve_local_file(path, allowed_local_media_path=None)
+                with self.local_path_cache_lock:
+                    self.local_path_cache[cache_key] = filepath
+                    if len(self.local_path_cache) > LOCAL_PATH_CACHE_MAX_ENTRIES:
+                        self.local_path_cache.pop(next(iter(self.local_path_cache)))
+                    else:
+                        pass
+            else:
+                pass
         return media_io.load_file(filepath)
 
     def load_resource(

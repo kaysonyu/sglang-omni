@@ -114,9 +114,9 @@ def decode_audio_bytes(
 
 
 def parse_wav_bytes(
-    data: bytes, source: str = "bytes"
+    data: bytes, source: str = "bytes", *, downmix: bool = True
 ) -> tuple[npt.NDArray[np.float32], int]:
-    """Parse PCM, IEEE-float, and G.711 WAV from bytes without torchaudio or PyAV."""
+    """Parse PCM, IEEE-float, and G.711 WAV with optional channel preservation."""
     if len(data) < 12:
         raise ValueError(f"Invalid WAV header: {source}")
     else:
@@ -172,6 +172,10 @@ def parse_wav_bytes(
         raise ValueError(f"Missing fmt chunk in WAV: {source}")
     else:
         pass
+    if not channels or (sample_rate <= 0 and fmt_tag not in (6, 7)):
+        raise ValueError(f"Invalid WAV channels or sample rate: {source}")
+    else:
+        pass
     if not data_bytes:
         raise ValueError(f"Missing data chunk in WAV: {source}")
     else:
@@ -216,12 +220,14 @@ def parse_wav_bytes(
     else:
         raise ValueError(f"Unsupported WAV format tag: {fmt_tag}")
 
-    if channels and channels > 1:
+    if not downmix:
+        audio = audio.reshape(-1, channels).T
+    elif channels and channels > 1:
         audio = audio.reshape(-1, channels).mean(axis=1)
     else:
         pass
 
-    return audio.astype(np.float32, copy=False), int(sample_rate)
+    return np.ascontiguousarray(audio, dtype=np.float32), int(sample_rate)
 
 
 def resample_linear(

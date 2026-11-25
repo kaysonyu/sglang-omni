@@ -3,20 +3,31 @@
 
 from __future__ import annotations
 
+import gc
+import logging
 from functools import partial
 from pathlib import Path
 from typing import Protocol
 
+import torch
+from sglang.kernels.ops.attention.position import compute_position_triton
+from sglang.kernels.ops.memory.common import write_req_to_token_pool_triton
+from sglang.kernels.ops.memory.small_copy import try_small_copy
 from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.layers.attention.flashattention_backend import FlashAttentionBackend
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.model_executor.cuda_graph_buffer_registry import CudaGraphBufferRegistry
+from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+    DecodeCudaGraphRunner,
+)
 from sglang.srt.server_args import ServerArgs
 
 from sglang_omni.model_runner.model_worker import ModelWorker
 from sglang_omni.models.moss_tts.engine_builder import MossTtsEngineBuilder
+from sglang_omni.models.moss_tts_moe.decode_graph_inputs import PaddedTailCopyRegistry
 from sglang_omni.models.moss_tts_moe.gpu_codes_runner import (
     GpuCodesOutputBuilder,
     GpuCodesRunner,
@@ -39,6 +50,64 @@ from sglang_omni.scheduling.engine_factory import SchedulerExtras, TtsEngineBuil
 from sglang_omni.scheduling.generation_batch_policy import get_decode_cuda_graph_bs
 from sglang_omni.scheduling.sglang_backend.output_processor import SGLangOutputProcessor
 
+logger = logging.getLogger(__name__)
+INPUT_WARMUP_SIZES = (1, 2, 16)
+
+
+def warmup_ar_input_kernels(
+    request_to_token: torch.Tensor, registries: list[CudaGraphBufferRegistry]
+) -> None:
+    """Compile graph-external input kernels without touching live request buffers."""
+    device = request_to_token.device
+    request_indices = torch.zeros(1, dtype=torch.long, device=device)
+    prefix_pointers = torch.zeros(1, dtype=torch.uint64, device=device)
+    prefix_lengths = torch.zeros(1, dtype=torch.long, device=device)
+    sequence_lengths = torch.ones(1, dtype=torch.long, device=device)
+    cache_locations = torch.zeros(2, dtype=torch.long, device=device)
+    temporary_pool = torch.empty_like(request_to_token[:1])
+    for offset in (0, 1):
+        write_req_to_token_pool_triton[(1,)](
+            temporary_pool,
+            request_indices,
+            prefix_pointers,
+            prefix_lengths,
+            sequence_lengths,
+            sequence_lengths,
+            cache_locations[offset : offset + 1],
+            request_to_token.shape[1],
+        )
+    compute_position_triton(
+        prefix_lengths.to(torch.int32), sequence_lengths.to(torch.int32), 1
+    )
+    for registry in registries:
+        fields = [
+            registry.get_slot(name)
+            for name in (
+                "input_ids",
+                "positions",
+                "out_cache_loc",
+                "req_pool_indices",
+                "seq_lens",
+            )
+            if registry.has_slot(name)
+        ]
+        for size in INPUT_WARMUP_SIZES:
+            if size > min(slot.buffer.numel() for slot in fields):
+                continue
+            else:
+                pass
+            # note (Zhang Yiyang): Allocator slices can shift out_cache_loc by one element and trigger another JIT variant.
+            for offset in (0, 1):
+                sources = []
+                for slot in fields:
+                    tensor = torch.zeros(size + offset, dtype=slot.dtype, device=device)
+                    start = offset if slot.name == "out_cache_loc" else 0
+                    sources.append(tensor[start : start + size])
+                destinations = [torch.empty_like(tensor) for tensor in sources]
+                copied = try_small_copy(destinations, sources)
+                assert copied
+    torch.cuda.synchronize(device)
+
 
 class MoEResultAdapter(Protocol):
     def __call__(self, data: MoERequestData) -> StagePayload: ...
@@ -57,9 +126,11 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
         initial_chunk_frames: int = 4,
         refill_chunk_frames: int | None = 10,
         stream_chunk_frames: int = 25,
+        enable_async_decode: bool = True,
     ) -> None:
         super().__init__(total_gpu_memory_fraction=total_gpu_memory_fraction)
         self.gpu_codes_root = gpu_codes_root
+        self.enable_async_decode = enable_async_decode
         self.initial_chunk_frames = initial_chunk_frames
         self.refill_chunk_frames = refill_chunk_frames
         self.stream_chunk_frames = stream_chunk_frames
@@ -177,6 +248,27 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
         else:
             pass
         if engine_config.cuda_graph_config.decode.backend != "disabled":
+            if (
+                model.device.type == "cuda"
+                and model.dtype == torch.bfloat16
+                and torch.cuda.get_device_capability(model.device)[0] == 9
+                and all(
+                    not unit.rvq_heads
+                    or (
+                        len(unit.rvq_heads) <= 3
+                        and tuple(unit.rvq_heads)
+                        == tuple(range(unit.rvq_heads[0], unit.rvq_heads[-1] + 1))
+                    )
+                    for unit in model.topology.execution_units
+                )
+            ):
+                model.stop_head_stream = torch.cuda.Stream(device=model.device)
+                model.fused_decode_history = True
+                logger.info(
+                    "MOSS-TTS MoE fused decode sampling, RVQ feedback and residual normalization enabled"
+                )
+            else:
+                pass
             model.decode_inputs = MoEDecodeInputs(
                 model.config, max(get_decode_cuda_graph_bs(server_args)), model.device
             )
@@ -186,8 +278,37 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
     def post_cuda_graph_setup(
         self, model: MossTTSMoESGLangModel, server_args: ServerArgs
     ) -> None:
-        # note (Zhang Yiyang): MoE samples inside the AR graph itself.
-        pass
+        # note (Zhang Yiyang): Keep persistent model objects out of request-time GC scans.
+        gc.collect()
+        gc.freeze()
+
+    def post_scheduler_setup(
+        self, scheduler: MoEScheduler, model_runner: MossTTSMoEModelRunner
+    ) -> None:
+        if model_runner.model.device.type != "cuda":
+            return
+        else:
+            pass
+        runner = model_runner.tp_worker.model_runner
+        graphs = runner.decode_cuda_graph_runner
+        scheduler.setup_decode_row_updates()
+        if isinstance(graphs, DecodeCudaGraphRunner):
+            graphs.buffer_registry = PaddedTailCopyRegistry.adopt(
+                graphs.buffer_registry
+            )
+            logger.info("MOSS-TTS MoE decode padded tail copy registry enabled")
+        else:
+            pass
+        registries = [
+            graph.buffer_registry
+            for graph in (
+                runner.prefill_cuda_graph_runner,
+                runner.decode_cuda_graph_runner,
+            )
+            if isinstance(graph, DecodeCudaGraphRunner)
+        ]
+        warmup_ar_input_kernels(scheduler.req_to_token_pool.req_to_token, registries)
+        logger.info("MOSS-TTS MoE graph-external AR input kernels warmed up")
 
     def make_adapters(
         self, model: MossTTSMoESGLangModel
@@ -205,7 +326,12 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
 
     def extra_scheduler_kwargs(self) -> SchedulerExtras[MoERequestData]:
         return {
-            "enable_async_decode": False,
+            "enable_async_decode": self.enable_async_decode,
+            "async_decode_resolve_before_prefill": True,
+            "prefill_coalesce_requests": 8,
+            "prefill_coalesce_wait_ms": 32.0,
+            "prefill_coalesce_notice_anchor": True,
+            "prefill_coalesce_notice_wait_ms": 12.0,
             "stream_output_builder": MoEStreamOutputBuilder(),
         }
 

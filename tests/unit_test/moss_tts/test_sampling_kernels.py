@@ -15,6 +15,7 @@ from torch._dynamo.utils import counters
 from sglang_omni.models.moss_tts.model_runner import MossTTSModelRunner
 from sglang_omni.models.moss_tts.sampling_kernels import (
     multinomial_with_seed_and_token_ids,
+    sample_seeded_fused,
     seeded_gumbel_argmax,
 )
 from sglang_omni.models.moss_tts.sglang_model import MossTTSDelaySGLangModel
@@ -22,6 +23,50 @@ from sglang_omni.models.moss_tts.sglang_model import MossTTSDelaySGLangModel
 pytestmark = pytest.mark.accelerator
 
 UINT32_MAX_HASH_POSITION = 1_707_985_137
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("update_history", [False, True])
+def test_graph_sampler_updates_active_penalty_history_only_when_requested(
+    update_history,
+):
+    rows, channels, vocab = 7, 2, 1024
+    logits = torch.zeros(rows, channels, vocab, device="cuda")
+    logits[:, :, 5] = 6.0
+    logits[:, :, 9] = 5.5
+    history = torch.zeros_like(logits, dtype=torch.bool)
+    penalties = torch.ones(rows, device="cuda")
+    penalties[1::2] = 1.2
+    params = dict(
+        temperature=torch.zeros(rows, device="cuda"),
+        top_p=torch.ones(rows, device="cuda"),
+        top_k=torch.full((rows,), 25, device="cuda", dtype=torch.long),
+        seeds=torch.arange(rows, device="cuda"),
+        positions=torch.zeros(rows, device="cuda", dtype=torch.long),
+        repetition_penalty=penalties,
+        history=history,
+        update_history=update_history,
+    )
+    for _ in range(3):
+        sample_seeded_fused(logits, **params)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        selected = sample_seeded_fused(logits, **params)
+    history.zero_()
+    graph.replay()
+    assert (selected == 5).all()
+    graph.replay()
+    expected = torch.full_like(selected, 5)
+    expected_history = torch.zeros_like(history)
+    if update_history:
+        expected[1::2] = 9
+        expected_history[1::2, :, 5] = True
+        expected_history[1::2, :, 9] = True
+    else:
+        pass
+    assert torch.equal(selected, expected)
+    assert torch.equal(history, expected_history)
 
 
 @pytest.mark.parametrize("equal_scores", [False, True], ids=["random", "tied"])
@@ -569,3 +614,92 @@ def test_moss_precompile_leaves_the_eager_samples_nothing_to_compile() -> None:
                     positions=torch.arange(rows, device=device),
                 )
     assert counters["stats"]["unique_graphs"] == compiled
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_fused_repetition_penalty_and_head_position(dtype: torch.dtype) -> None:
+    device = torch.device("cuda")
+    generator = torch.Generator(device=device).manual_seed(42)
+    rows, vocab = 16, 1024
+    history = torch.rand(rows, 24, vocab, device=device, generator=generator) < 0.1
+    penalty = torch.tensor([1.0, 1.2, 0.9, 1.0], device=device).repeat(4)
+    positions = torch.arange(rows, device=device, dtype=torch.long) * 24
+    params = dict(
+        temperature=torch.tensor([1.7, 0.0, 0.8, 1.2], device=device).repeat(4),
+        top_p=torch.tensor([0.8, 1.0, 0.9, 0.5], device=device).repeat(4),
+        top_k=torch.tensor([25, 0, 50, 1], device=device).repeat(4),
+        seeds=torch.arange(rows, device=device, dtype=torch.long) + 42,
+    )
+    for _ in range(8):
+        logits = (
+            torch.randn(rows, vocab, device=device, dtype=dtype, generator=generator)
+            * 4
+        )
+        scores = logits.float()
+        for channel in (0, 1, 23):
+            penalized = torch.where(
+                history[:, channel],
+                torch.where(
+                    scores < 0, scores * penalty[:, None], scores / penalty[:, None]
+                ),
+                scores,
+            )
+            expected = sample_seeded_fused(
+                penalized, positions=positions + channel, **params
+            )
+            actual = sample_seeded_fused(
+                logits,
+                repetition_penalty=penalty,
+                history=history[:, channel],
+                positions=positions,
+                position_offset=channel,
+                **params,
+            )
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        positions.add_(24)
+        history.logical_not_()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@torch.no_grad()
+def test_grouped_sampler_keeps_channel_rng_and_live_graph_inputs(
+    dtype: torch.dtype,
+) -> None:
+    torch.manual_seed(43)
+    logits = torch.randn(3, 2, 1024, dtype=dtype, device="cuda")
+    history = (torch.rand(3, 24, 1024, device="cuda") > 0.8)[:, 7:9]
+    parameters = dict(
+        temperature=torch.full((3,), 1.7, device="cuda"),
+        top_p=torch.full((3,), 0.8, device="cuda"),
+        top_k=torch.full((3,), 25, dtype=torch.long, device="cuda"),
+        seeds=torch.arange(3, device="cuda") + 42,
+        positions=torch.arange(3, device="cuda") * 24,
+        repetition_penalty=torch.tensor([0.9, 1.0, 1.2], device="cuda"),
+    )
+    sample_seeded_fused(logits, history=history, position_offset=7, **parameters)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = sample_seeded_fused(
+            logits, history=history, position_offset=7, **parameters
+        )
+    for top_k in ([25, 25, 25], [0, 1, 64], [25, 31, 32]):
+        parameters["top_k"].copy_(torch.tensor(top_k, device="cuda"))
+        parameters["seeds"].add_(117)
+        parameters["positions"].add_(13)
+        logits.round_()
+        graph.replay()
+        expected = torch.stack(
+            [
+                sample_seeded_fused(
+                    logits[:, channel],
+                    history=history[:, channel],
+                    position_offset=7 + channel,
+                    **parameters,
+                )
+                for channel in range(2)
+            ],
+            dim=1,
+        )
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)

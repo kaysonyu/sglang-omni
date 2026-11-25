@@ -29,7 +29,7 @@ from sglang_omni.proto import (
     StagePayload,
     SubmitMessage,
 )
-from sglang_omni.proto.messages import StreamChunkBatchMessage
+from sglang_omni.proto.messages import PrefillNoticeMessage, StreamChunkBatchMessage
 from sglang_omni.proto.session import (
     SESSION_METADATA_KEY,
     SessionIdentity,
@@ -37,7 +37,7 @@ from sglang_omni.proto.session import (
     TimedChunk,
 )
 from sglang_omni.scheduling import omni_scheduler as omni_scheduler_module
-from sglang_omni.scheduling.message import IncomingMessage
+from sglang_omni.scheduling.message import IncomingMessage, OutgoingMessage
 from sglang_omni.scheduling.omni_scheduler import OmniScheduler
 from sglang_omni.scheduling.session import SessionHooks, SessionScheduler
 from sglang_omni.scheduling.simple_scheduler import SimpleScheduler
@@ -2074,5 +2074,52 @@ def test_session_route_rejects_a_stream_edge_off_the_route() -> None:
         )
         assert [msg.success for msg in control_plane.completions] == [False]
         assert "linear payload edges" in control_plane.completions[0].error
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("colocated", [False, True])
+def test_prefill_notice_routes_without_payload_and_stamps_receipt(
+    monkeypatch, colocated
+):
+    class NoticeScheduler(FakeScheduler):
+        def __init__(self):
+            super().__init__()
+            self.notices = []
+
+        def note_prefill_notice(self, request_id, notice_s):
+            self.notices.append((request_id, notice_s))
+
+    async def run():
+        scheduler = NoticeScheduler()
+        receiver = make_stage(name="tts_engine", scheduler=scheduler)
+        dispatcher = LocalStageDispatcher()
+        dispatcher.register(receiver)
+        sender = make_stage(
+            name="preprocessing",
+            endpoints={"tts_engine": "inproc://engine"},
+            same_process_targets={"tts_engine"} if colocated else set(),
+            local_dispatcher=dispatcher if colocated else None,
+        )
+        monkeypatch.setattr(stage_runtime_module.time, "perf_counter", lambda: 123.5)
+        sender.active_requests.add("request")
+        sender.scheduler.outbox.put(
+            OutgoingMessage(
+                request_id="request", type="prefill_notice", target="tts_engine"
+            )
+        )
+        sender.scheduler.outbox.put(OutgoingMessage(request_id="", type="wakeup"))
+        await sender.drain_outbox()
+        if colocated:
+            assert sender.control_plane.sent_to_stage == []
+        else:
+            target, endpoint, message = sender.control_plane.sent_to_stage[0]
+            assert (target, endpoint) == ("tts_engine", "inproc://engine")
+            assert isinstance(message, PrefillNoticeMessage)
+            assert message.from_stage == "preprocessing"
+            received = deserialize_message(serialize_message(message))
+            await receiver.handle_message(received)
+        assert scheduler.notices == [("request", 123.5)]
+        assert scheduler.inbox.empty()
 
     asyncio.run(run())

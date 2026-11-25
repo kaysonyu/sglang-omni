@@ -17,6 +17,7 @@ from sglang_omni.models.moss_tts.audio_tokenizer import (
     MossAudioTokenizerVocoderDecoder,
     MossAudioVocoder,
     PatchedPretransform,
+    ResidualLFQ,
     load_moss_audio_encoder,
     load_moss_audio_vocoder,
     normalize_moss_audio_tokenizer_v1_transformer_state_dict,
@@ -24,6 +25,7 @@ from sglang_omni.models.moss_tts.audio_tokenizer import (
     resolve_moss_audio_dtype,
     resolve_moss_audio_sample_rate,
 )
+from sglang_omni.models.moss_tts.encoder_kernels import scaled_residual_layer_norm
 
 
 def tiny_config() -> dict:
@@ -767,3 +769,63 @@ def test_shared_audio_sample_rate_resolution(
 def test_shared_audio_sample_rate_resolution_rejects_missing_value() -> None:
     with pytest.raises(ValueError, match="sampling_rate or sample_rate"):
         resolve_moss_audio_sample_rate(object(), object())
+
+
+@pytest.mark.accelerator
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("channels", [768, 1280, 2048])
+@torch.no_grad()
+def test_encoder_residual_norm_keeps_bf16_rounding(channels):
+    torch.manual_seed(42)
+    residual = torch.randn(17, channels, device="cuda", dtype=torch.bfloat16)
+    update = torch.randn_like(residual)
+    scale = torch.randn(channels, device="cuda", dtype=torch.bfloat16)
+    norm = torch.nn.LayerNorm(channels, device="cuda", dtype=torch.bfloat16)
+    expected = residual + update * scale
+    summed, normalized = scaled_residual_layer_norm(residual, update, scale, norm)
+    assert torch.equal(summed, expected)
+    assert torch.equal(normalized, norm(expected))
+
+
+def test_reference_loudness_policy_preserves_raw_waveform_when_disabled():
+    model = MossAudioTokenizerEncoder(tiny_config())
+    raw = torch.tensor([0.01, -0.02, 0.03, -0.04])
+    legacy = MossAudioEncoder(model, device="cpu")
+    current = MossAudioEncoder(model, device="cpu", should_normalize_loudness=False)
+    assert torch.equal(current.prepare_waveform(raw, model.sampling_rate), raw)
+    assert torch.equal(
+        legacy.prepare_waveform(raw, model.sampling_rate),
+        legacy.loudness_normalize(raw),
+    )
+
+
+@pytest.mark.accelerator
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.no_grad()
+def test_sdpa_encoder_uses_fused_norms():
+    config = tiny_config()
+    config["encoder_kwargs"][1].update(d_model=32, num_heads=2, dim_feedforward=64)
+    model = (
+        MossAudioTokenizerEncoder(
+            config, compute_dtype=torch.bfloat16, attention_backend="sdpa"
+        )
+        .cuda()
+        .eval()
+    )
+    encoder = MossAudioEncoder(model, device="cuda")
+    assert encoder.enable_fused_encoder_norms()
+    assert not model.supports_packed_attention()
+    assert model.encoder[1].transformer.fold_residual_layer_norm
+    output = model.batch_encode([torch.randn(1, 16, device="cuda")], num_quantizers=2)
+    assert output.audio_codes.shape == (2, 1, 8)
+
+
+def test_codes_only_reference_encoding_preserves_public_quantizer_forward():
+    torch.manual_seed(42)
+    quantizer = ResidualLFQ(tiny_config()["quantizer_kwargs"], device="cpu")
+    values = torch.randn(2, 4, 7)
+    lengths = torch.tensor([7, 3])
+    quantized, expected, actual_lengths = quantizer(values, lengths, 2)
+    assert quantized.shape == values.shape
+    assert torch.equal(actual_lengths, lengths)
+    assert torch.equal(quantizer.encode_codes(values, lengths, 2), expected)

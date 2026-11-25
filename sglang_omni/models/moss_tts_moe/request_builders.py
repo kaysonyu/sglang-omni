@@ -7,6 +7,7 @@ import math
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Protocol
 
 import torch
 from sglang.srt.managers.schedule_batch import Req
@@ -42,6 +43,8 @@ class MoERequestData(ARRequestData):
     req: Req | None = None
     synced: bool = False
     generation_steps: int = 0
+    sampling_steps: int = 0
+    next_codes_device: torch.Tensor | None = None
     stage_payload: StagePayload | None = None
     state: MossTTSLocalState = field(default_factory=MossTTSLocalState)
     prompt: dict[str, torch.Tensor] = field(default_factory=dict)
@@ -152,11 +155,16 @@ def resolve_prism_audio(
         return audio
 
 
+class PrefillNoticeCallback(Protocol):
+    def __call__(self, request_id: str) -> None: ...
+
+
 def preprocess_prism_payload(
     payload: StagePayload,
     *,
     processor: ProcessorMixin,
     reference_encoder: MossReferenceEncoder | None,
+    notify_prefill_intent: PrefillNoticeCallback | None = None,
 ) -> StagePayload:
     params = payload.request.params or {}
     tts_params = (payload.request.metadata or {}).get("tts_params") or {}
@@ -282,6 +290,10 @@ def preprocess_prism_payload(
             "Invalid MOSS-TTS MoE input: audio prefix and max_new_tokens exceed "
             f"the streaming budget of {MOSS_TTS_MOE_MAX_STREAMING_FRAMES} audio frames"
         )
+    else:
+        pass
+    if notify_prefill_intent is not None:
+        notify_prefill_intent(payload.request_id)
     else:
         pass
     prompt = build_moss_tts_moe_prompt(processor, message, audio_prefix_codes)

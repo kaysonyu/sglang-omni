@@ -13,6 +13,7 @@ patched to a sentinel.
 from __future__ import annotations
 
 import threading
+from collections import deque
 from concurrent.futures import Future
 from types import SimpleNamespace, TracebackType
 from unittest import mock
@@ -41,6 +42,9 @@ class StubScheduler:
 
     enable_plain_fallback = False
     get_coalesced_batch_prefill = OmniScheduler.get_coalesced_batch_prefill
+    prefill_coalesce_notice_anchor = False
+    release_coalesced_prefill = OmniScheduler.release_coalesced_prefill
+    note_prefill_notice = OmniScheduler.note_prefill_notice
 
     def __init__(
         self,
@@ -348,6 +352,152 @@ def test_newcomer_after_queue_drain_waits_its_own_window(upstream, clock):
     assert sched.get_new_batch_prefill() is None
 
     clock.return_value = 100.12  # newcomer's own deadline expires
+    assert sched.get_new_batch_prefill() is UPSTREAM_BATCH
+
+
+def test_with_notice_anchoring_off_a_notice_moves_no_window(upstream, clock):
+    sched = StubScheduler(coalesce_requests=8, wait_ms=32.0)
+    sched.note_prefill_notice("noticed", 99.0)
+    sched.waiting_queue = [make_req(100.0)]
+
+    clock.return_value = 100.031
+    assert sched.get_new_batch_prefill() is None
+
+    clock.return_value = 100.0325
+    assert sched.get_new_batch_prefill() is UPSTREAM_BATCH
+
+
+class NoticeStubScheduler(StubScheduler):
+    """The gate with notice anchoring on, over the scheduler's own notice and input passes."""
+
+    prefill_coalesce_notice_anchor = True
+    early_request_builds = False
+    refresh_prefill_notices = OmniScheduler.refresh_prefill_notices
+    is_live_prefill_notice = OmniScheduler.is_live_prefill_notice
+    take_prefill_notice_anchor = OmniScheduler.take_prefill_notice_anchor
+    find_request_data = OmniScheduler.find_request_data
+    process_input_requests = OmniScheduler.process_input_requests
+    stage_request_build_payloads = OmniScheduler.stage_request_build_payloads
+    drain_request_build_results = OmniScheduler.drain_request_build_results
+    drain_request_admission_results = OmniScheduler.drain_request_admission_results
+
+    def __init__(self) -> None:
+        super().__init__(coalesce_requests=8, wait_ms=32.0)
+        self.prefill_coalesce_notice_wait_s = 0.012
+        self.received_prefill_notices: deque[tuple[str, float]] = deque()
+        self.prefill_notices: dict[str, float] = {}
+        self.prefill_notice_floor_s = float("-inf")
+        self.should_raise_prefill_notice_floor = False
+        self.prefill_notice_cutoff_s: float | None = None
+        self.has_logged_prefill_notice_anchor = False
+        self.aborted_request_ids: set[str] = set()
+        self.completed_request_ids: dict[str, None] = {}
+        self.deferred_request_payloads: dict = {}
+        self.request_build_executor = None
+        self.running_batch = SimpleNamespace(is_empty=lambda: False, reqs=[])
+        self.cur_batch = None
+        self.last_batch = None
+        self.async_pending = None
+
+    def pending_batches(self) -> tuple:
+        return ()
+
+    def queue(self, request_id: str, now_s: float) -> None:
+        """Queue a payload with the stamp the scheduler's queue entry gives it."""
+        self.waiting_queue.append(
+            SimpleNamespace(
+                rid=request_id,
+                omni_data=object(),
+                _coalesce_enqueue_t=self.take_prefill_notice_anchor(request_id, now_s),
+            )
+        )
+
+
+def test_a_notice_opens_no_window_before_the_first_input_pass_after_a_prefill(
+    upstream, clock
+):
+    """A notice received while the previous prefill launched opened the next window before any payload could join it, which shrank groups like a shorter window."""
+    sched = NoticeStubScheduler()
+    sched.queue("previous", 99.9)
+    sched.note_prefill_notice("late", 99.99)
+    clock.return_value = 99.995
+    assert sched.get_new_batch_prefill() is UPSTREAM_BATCH
+    sched.waiting_queue = []
+    clock.return_value = 100.0
+    sched.process_input_requests([])
+    sched.queue("first", 100.02)
+
+    # Anchored at the input pass (100.0), the window and its wait for "late" end at 100.044; anchored at the notice they would have ended at 100.034.
+    clock.return_value = 100.0345
+    assert sched.get_new_batch_prefill() is None
+    sched.queue("late", 100.036)
+    assert (
+        sched.waiting_queue[-1]._coalesce_enqueue_t == 100.0
+    )  # noqa: leading-underscore  # production name
+    clock.return_value = 100.036
+    assert sched.get_new_batch_prefill() is UPSTREAM_BATCH
+
+
+@pytest.mark.parametrize("does_member_queue", [True, False])
+def test_an_expired_window_waits_for_the_requests_noticed_by_its_first_expired_check(
+    upstream, clock, does_member_queue
+):
+    """A cutoff at oldest + T dropped the requests noticed in the scheduler's lag past the window; the hold waits for them, up to T + W, and not for later notices."""
+    sched = NoticeStubScheduler()
+    sched.queue("first", 100.0)
+    sched.note_prefill_notice("in-lag", 100.033)
+
+    clock.return_value = 100.034
+    assert sched.get_new_batch_prefill() is None
+    sched.note_prefill_notice("after-cutoff", 100.035)
+    clock.return_value = 100.0439
+    assert sched.get_new_batch_prefill() is None
+
+    if does_member_queue:
+        sched.queue("in-lag", 100.0439)
+    else:
+        clock.return_value = 100.0445
+    assert sched.get_new_batch_prefill() is UPSTREAM_BATCH
+
+
+def test_a_notice_whose_payload_never_comes_extends_one_hold_then_expires(
+    upstream, clock
+):
+    """A notice without a payload (the prompt processor failed after it) stayed the oldest anchor of every later hold."""
+    sched = NoticeStubScheduler()
+    sched.note_prefill_notice("phantom", 100.0)
+    sched.queue("first", 100.0)
+    clock.return_value = 100.035
+    assert sched.get_new_batch_prefill() is None
+    clock.return_value = 100.0445
+    assert sched.get_new_batch_prefill() is UPSTREAM_BATCH
+
+    sched.waiting_queue = []
+    clock.return_value = 100.05
+    sched.process_input_requests([])
+    sched.queue("next", 100.06)
+    clock.return_value = 100.091
+    assert sched.get_new_batch_prefill() is None
+    clock.return_value = 100.0925
+    assert sched.get_new_batch_prefill() is UPSTREAM_BATCH
+
+
+@pytest.mark.parametrize("request_state", ["queued", "completed", "aborted"])
+def test_a_notice_of_a_request_already_received_or_aborted_extends_no_hold(
+    upstream, clock, request_state
+):
+    sched = NoticeStubScheduler()
+    sched.queue("first", 100.0)
+    if request_state == "queued":
+        sched.note_prefill_notice("first", 100.02)
+    elif request_state == "completed":
+        sched.completed_request_ids["done"] = None
+        sched.note_prefill_notice("done", 100.02)
+    else:
+        sched.note_prefill_notice("gone", 100.02)
+        sched.aborted_request_ids.add("gone")
+
+    clock.return_value = 100.0325
     assert sched.get_new_batch_prefill() is UPSTREAM_BATCH
 
 

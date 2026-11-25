@@ -27,8 +27,8 @@ class RecordingEncoder:
         self.sample_rate = 8000
         self.number_channels = channels
         self.device = "cpu"
-        self.model = SimpleNamespace(encoder_dtype=torch.float32)
         self.should_normalize_loudness = True
+        self.model = SimpleNamespace(encoder_dtype=torch.float32)
         self.calls: list[list[torch.Tensor]] = []
         self.threads: list[int] = []
         self.entered = threading.Event()
@@ -158,39 +158,55 @@ def test_cache_hit_skips_audio_loading_and_returns_owned_codes(
 
 @pytest.mark.parametrize("cache_enabled", [False, True])
 @pytest.mark.parametrize("batch_size", [1, 8])
-def test_reference_preparation_runs_on_encoding_worker(
+def test_reference_preparation_overlaps_encoding(
     request: pytest.FixtureRequest,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     cache_enabled: bool,
     batch_size: int,
 ) -> None:
-    path = tmp_path / "reference.wav"
-    audio_source(path)
+    first_path = tmp_path / "first.wav"
+    second_path = tmp_path / "second.wav"
+    audio_source(first_path)
+    audio_source(second_path, amplitude=0.5)
     prepared_threads: list[int] = []
+    second_prepared = threading.Event()
     original = reference_encoder.load_audio
 
     def load(
         source: str | bytes, *, source_name: str, target_sample_rate: int, mono: bool
     ) -> np.ndarray:
         prepared_threads.append(threading.get_ident())
-        return original(
+        waveform = original(
             source,
             source_name=source_name,
             target_sample_rate=target_sample_rate,
             mono=mono,
         )
+        if source == str(second_path):
+            second_prepared.set()
+        else:
+            pass
+        return waveform
 
     monkeypatch.setattr(reference_encoder, "load_audio", load)
     codec = RecordingEncoder()
+    codec.release = threading.Event()
     encoder = make_encoder(
         request, codec, cache_enabled=cache_enabled, batch_size=batch_size
     )
-    assert torch.all(encoder.encode(path) == 250)
-    assert torch.all(encoder.encode(path) == 250)
-    assert len(prepared_threads) == (1 if cache_enabled else 2)
-    assert prepared_threads == codec.threads
-    assert all(thread != threading.get_ident() for thread in prepared_threads)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(encoder.encode, first_path)
+        try:
+            assert codec.entered.wait(timeout=5)
+            second = pool.submit(encoder.encode, second_path)
+            assert second_prepared.wait(timeout=5)
+        finally:
+            codec.release.set()
+        assert torch.all(first.result(timeout=5) == 250)
+        assert torch.all(second.result(timeout=5) == 500)
+    assert not set(prepared_threads).intersection(codec.threads)
+    assert len(set(codec.threads)) == 1
 
 
 def test_file_changes_during_encoding_are_not_cached_under_old_identity(
@@ -308,6 +324,42 @@ def test_close_is_idempotent_and_rejects_new_work(
         encoder.encode(path)
 
 
+def test_close_during_reference_preparation(
+    request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "reference.wav"
+    audio_source(path)
+    preparing = threading.Event()
+    release = threading.Event()
+    original = reference_encoder.load_audio
+
+    def load(
+        source: str | bytes, *, source_name: str, target_sample_rate: int, mono: bool
+    ) -> np.ndarray:
+        preparing.set()
+        assert release.wait(timeout=5)
+        return original(
+            source,
+            source_name=source_name,
+            target_sample_rate=target_sample_rate,
+            mono=mono,
+        )
+
+    monkeypatch.setattr(reference_encoder, "load_audio", load)
+    codec = RecordingEncoder()
+    encoder = make_encoder(request, codec)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(encoder.encode, path)
+        try:
+            assert preparing.wait(timeout=5)
+            encoder.close()
+        finally:
+            release.set()
+        with pytest.raises(RuntimeError, match="closed"):
+            future.result(timeout=5)
+    assert not codec.calls
+
+
 @pytest.mark.parametrize("variant", ["delay", "local"])
 def test_context_replacement_closes_old_encoder(
     request: pytest.FixtureRequest, tmp_path: Path, variant: str
@@ -338,9 +390,22 @@ def test_context_replacement_closes_old_encoder(
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.parametrize("cache_enabled", [False, True])
 def test_reference_encoding_uses_dedicated_cuda_stream(
-    request: pytest.FixtureRequest, tmp_path: Path, cache_enabled: bool
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    cache_enabled: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[tuple[int, torch.cuda.Stream]] = []
+    preparation: list[tuple[int, torch.cuda.Stream, bool]] = []
+    original_prepare = MossAudioEncoder.prepare_waveform
+
+    def prepare(self, waveform, sample_rate, *, pin_upload=False):
+        preparation.append(
+            (threading.get_ident(), torch.cuda.current_stream(), pin_upload)
+        )
+        return original_prepare(self, waveform, sample_rate, pin_upload=pin_upload)
+
+    monkeypatch.setattr(MossAudioEncoder, "prepare_waveform", prepare)
     device = torch.device("cuda", torch.cuda.current_device())
 
     class CudaCodec:
@@ -375,6 +440,7 @@ def test_reference_encoding_uses_dedicated_cuda_stream(
     assert thread != threading.get_ident()
     assert stream.device == device
     assert stream != torch.cuda.default_stream(device)
+    assert preparation == [(threading.get_ident(), stream, True)]
 
 
 def test_reference_cache_separates_loudness_policies() -> None:

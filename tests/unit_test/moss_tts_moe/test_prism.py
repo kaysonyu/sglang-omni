@@ -12,7 +12,6 @@ from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.sampling.sampling_params import SamplingParams
 from torch import nn
 
-from sglang_omni.models.moss_tts.channel_embedding import ChannelEmbeddingTables
 from sglang_omni.models.moss_tts.model_runner import MossTTSModelRunner
 from sglang_omni.models.moss_tts.sampling_kernels import sample_seeded_fused
 from sglang_omni.models.moss_tts_moe import engine_builder, model_runner
@@ -57,6 +56,10 @@ def device(request: pytest.FixtureRequest) -> torch.device:
 @pytest.fixture
 def runner() -> MossTTSMoEModelRunner:
     runner = MossTTSMoEModelRunner.__new__(MossTTSMoEModelRunner)
+    runner.token_id_host_bufs = None
+    runner.token_id_host_slot = 0
+    runner.token_id_events = []
+    runner.token_id_event_slot = 0
     runner.model = SimpleNamespace(
         config=SimpleNamespace(
             text_pad_idx=0,
@@ -253,10 +256,6 @@ def embedding_model() -> MossTTSMoESGLangModel:
     model.audio_lm_heads = nn.ModuleList(
         [nn.Linear(2, 2, bias=False) for _ in range(2)]
     )
-    model.channel_embedding_tables = ChannelEmbeddingTables()
-    model.register_buffer(
-        "input_rvq_mask", torch.tensor([True, False]), persistent=False
-    )
     return model
 
 
@@ -361,7 +360,11 @@ def test_stop_step_is_excluded_but_length_limited_frame_is_kept(
     data = MoERequestData(
         prompt=prompt(),
         stream_metadata={"stream": True, "n_vq": 2},
-        req=SimpleNamespace(sampling_params=SimpleNamespace(stop_token_ids=[9])),
+        req=SimpleNamespace(
+            sampling_params=SimpleNamespace(stop_token_ids=[9]),
+            finished=lambda: False,
+            is_retracted=False,
+        ),
     )
     request = SchedulerRequest(request_id="test", data=data)
     stream = MoEStreamOutputBuilder()
@@ -617,3 +620,104 @@ def test_stop_probability_threshold_and_mixed_batch(
     )
     runner.post_decode(result, None, None, requests)
     assert result.next_token_ids.cpu().tolist() == [8, 8, 9]
+
+
+@pytest.mark.accelerator
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_pending_decode_uses_latest_device_frame_and_resolves_in_order(runner):
+    device = torch.device("cuda")
+    runner.model.device = device
+    runner.model.decode_inputs = MoEDecodeInputs(runner.model.config, 4, device)
+    runner.next_host_staging = lambda shape, dtype: torch.empty(
+        shape, dtype=dtype, pin_memory=True
+    )
+    requests = [make_request("left", [[1, 2]]), make_request("right", [[3, 4]])]
+    first = batch_result([[4.0, 0.0], [4.0, 0.0]], [[5, 6], [7, 8]], device)
+    first_host = runner.post_decode_launch(first, None, requests)
+    runner.prepare(requests, prefill=False)
+    assert runner.model.decode_inputs.rows[:2, 1:].tolist() == [[5, 6], [7, 8]]
+    assert runner.model.decode_inputs.positions[:2].tolist() == [4, 4]
+    second = batch_result([[4.0, 0.0], [4.0, 0.0]], [[9, 10], [11, 12]], device)
+    second_host = runner.post_decode_launch(second, None, requests)
+    torch.cuda.synchronize()
+    outputs = {
+        r.request_id: RequestOutput(request_id=r.request_id, data=8) for r in requests
+    }
+    runner.post_decode_resolve(first_host, first, None, None, requests)
+    runner.post_process_outputs(first, SimpleNamespace(requests=requests), outputs)
+    assert [r.data.output_codes[-1].tolist() for r in requests] == [[5, 6], [7, 8]]
+    runner.prepare(requests[::-1], prefill=False)
+    assert runner.model.decode_inputs.rows[:2, 1:].tolist() == [[11, 12], [9, 10]]
+    assert runner.model.decode_inputs.positions[:2].tolist() == [6, 6]
+    requests[1].data.req = SimpleNamespace(finished=lambda: False, is_retracted=True)
+    runner.post_decode_resolve(second_host, second, None, None, requests)
+    runner.post_process_outputs(second, SimpleNamespace(requests=requests), outputs)
+    assert requests[0].data.output_codes[-1].tolist() == [9, 10]
+    assert len(requests[1].data.output_codes) == 2
+
+
+@pytest.mark.accelerator
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_reprefill_discards_speculative_sampling_state(runner):
+    runner.model.device = torch.device("cuda")
+    buffers = MoEDecodeInputs(runner.model.config, 4, runner.model.device)
+    runner.model.decode_inputs = buffers
+    request = make_request("retry", [[1, 2]])
+    request.data.sampling_steps = 3
+    request.data.next_codes_device = torch.tensor([9, 10], device="cuda")
+    request.data.req = SimpleNamespace(prefix_len=0, extend_len=3)
+    buffers.previous_upload = object()
+    runner.prepare([request], prefill=True)
+    assert request.data.sampling_steps == 1
+    assert request.data.next_codes_device is None
+    assert buffers.previous_upload is None
+    assert runner.model.batch_inputs.rows[-1, 1:].tolist() == [1, 2]
+
+
+@pytest.mark.accelerator
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_device_penalty_history_survives_pending_frames_and_row_reordering(runner):
+    runner.model.device = torch.device("cuda")
+    runner.model.fused_decode_history = True
+    buffers = MoEDecodeInputs(runner.model.config, 4, runner.model.device)
+    runner.model.decode_inputs = buffers
+    runner.next_host_staging = lambda shape, dtype: torch.empty(
+        shape, dtype=dtype, pin_memory=True
+    )
+    requests = [
+        make_request(
+            str(i),
+            [[i + 1, i + 2]],
+            sampling={"audio_temperature": 0.0, "audio_repetition_penalty": 1.2},
+        )
+        for i in range(2)
+    ]
+    runner.prepare(requests, prefill=False)
+    expected = buffers.history[:2].clone()
+    logits = torch.zeros(2, 2, 1024, device="cuda")
+    logits[:, 0, 5] = 6
+    logits[:, 1, 6] = 6
+    selected = model_runner.sample_seeded_fused(
+        logits,
+        temperature=buffers.temperature[:2],
+        top_p=buffers.top_p[:2],
+        top_k=buffers.top_k[:2],
+        seeds=buffers.seeds[:2],
+        positions=buffers.positions[:2],
+        repetition_penalty=buffers.penalty[:2],
+        history=buffers.history[:2],
+        update_history=True,
+    )
+    expected.scatter_(2, selected[:, :, None], True)
+    result = batch_result(
+        [[4.0, 0.0], [4.0, 0.0]], [[0, 0], [0, 0]], torch.device("cuda")
+    )
+    result.logits_output.customized_info["audio_codes"] = selected
+    runner.post_decode_launch(result, None, requests)
+    runner.prepare(requests, prefill=False)
+    assert torch.equal(buffers.history[:2], expected)
+    runner.prepare(requests[::-1], prefill=False)
+    assert torch.equal(buffers.history[:2], expected.flip(0))
+    requests[0].data.state.generation_kwargs["audio_repetition_penalty"] = 0.9
+    runner.prepare(requests, prefill=False)
+    assert torch.equal(buffers.history[:2], expected)

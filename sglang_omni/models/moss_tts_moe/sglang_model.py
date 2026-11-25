@@ -25,14 +25,18 @@ from sglang.srt.models.qwen3 import Qwen3Attention, Qwen3MLP
 from torch import nn
 from transformers import PretrainedConfig
 
-from sglang_omni.models.moss_tts.channel_embedding import ChannelEmbeddingTables
 from sglang_omni.models.moss_tts.sampling_kernels import (
     MAX_FUSED_SAMPLE_VOCAB,
     sample_seeded_branchless,
     sample_seeded_fused,
 )
 from sglang_omni.models.moss_tts_moe.config import prism_cache_layout
+from sglang_omni.models.moss_tts_moe.embedding_kernels import (
+    feedback_embeddings,
+    input_embeddings,
+)
 from sglang_omni.models.moss_tts_moe.moe import MossTTSMoESparseBlock
+from sglang_omni.models.moss_tts_moe.normalization_kernels import residual_rmsnorm
 
 
 class FrameSampler(Protocol):
@@ -80,12 +84,24 @@ class MoEDecodeInputs:
             capacity, config.n_vq, dtype=torch.long, device=device
         )
         self.sample_indices = torch.arange(capacity, device=device)
-        self.temperature = torch.ones(capacity, device=device)
-        self.top_p = torch.ones(capacity, device=device)
-        self.top_k = torch.ones(capacity, dtype=torch.long, device=device)
-        self.seeds = torch.zeros(capacity, dtype=torch.long, device=device)
-        self.positions = torch.zeros(capacity, dtype=torch.long, device=device)
-        self.penalty = torch.ones(capacity, device=device)
+        self.host_sampling = torch.zeros(6, capacity, dtype=torch.long)
+        self.host_sampling[:3].view(torch.float32)[:, :capacity].fill_(1)
+        self.host_sampling[3].fill_(1)
+        self.sampling_buffer = self.host_sampling.to(device, copy=True)
+        self.sampling_floats = self.sampling_buffer[:3].view(torch.float32)[
+            :, :capacity
+        ]
+        self.sampling_ints = self.sampling_buffer[3:]
+        self.temperature, self.top_p, self.penalty = self.sampling_floats.unbind()
+        self.top_k, self.seeds, self.positions = self.sampling_ints.unbind()
+        self.previous_upload = None
+        self.rows_cpu = torch.zeros_like(
+            self.rows, device="cpu", pin_memory=device.type == "cuda"
+        )
+        self.rows_cpu[:, 0] = config.text_pad_idx
+        self.floats_cpu = self.host_sampling[:3].view(torch.float32)[:, :capacity]
+        self.ints_cpu = self.host_sampling[3:]
+        self.arrivals = torch.zeros(capacity, dtype=torch.int64, device=device)
         self.history = torch.zeros(
             capacity,
             config.n_vq,
@@ -198,6 +214,10 @@ class MoETransformer(nn.Module):
 
 
 class MossTTSMoESGLangModel(nn.Module):
+    stop_head_stream: torch.cuda.Stream | None = None
+    fused_decode_history = False
+    reported_seams = False
+
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -231,19 +251,6 @@ class MossTTSMoESGLangModel(nn.Module):
             nn.Linear(self.hidden_size, config.speech_vocab_size, bias=False)
             for _ in range(self.n_vq)
         )
-        self.channel_embedding_tables = ChannelEmbeddingTables()
-        self.register_buffer(
-            "input_rvq_mask",
-            torch.tensor(
-                [
-                    channel + 1 in config.prism_input_rvq_channels
-                    for channel in range(self.n_vq)
-                ],
-                dtype=torch.bool,
-                device=self.device,
-            ),
-            persistent=False,
-        )
         self.stop_head = nn.Linear(self.hidden_size, 2, bias=False, dtype=torch.float32)
         self.start_layer = 0
         self.end_layer = len(prism_cache_layout(config))
@@ -266,27 +273,25 @@ class MossTTSMoESGLangModel(nn.Module):
             pass
         return self.audio_embeddings[channel].weight
 
-    def prepare_inputs(self, inputs: MoEBatchInputs) -> torch.Tensor:
-        text = inputs.item_kind.eq(0)
-        active = text & inputs.rows[:, 0].ne(self.config.text_pad_idx)
+    def prepare_inputs(
+        self, inputs: MoEBatchInputs, *, decode_target: bool = False
+    ) -> torch.Tensor:
         if inputs.rows.is_cuda:
-            weights = [
+            return input_embeddings(
+                inputs.rows,
+                inputs.item_kind,
+                inputs.audio_role,
+                inputs.retention,
                 self.transformer.embed_tokens.weight,
-                *[self.audio_weight(channel) for channel in range(self.n_vq)],
-            ]
-            if self.channel_embedding_tables.refresh(weights):
-                audio_active = ~text[:, None] & (
-                    inputs.audio_role.ne(2)[:, None]
-                    | (inputs.retention & self.input_rvq_mask)
-                )
-                active_columns = torch.cat((active[:, None], audio_active), dim=1)
-                return self.channel_embedding_tables.embed(
-                    inputs.rows.masked_fill(~active_columns, -1), weights
-                )
-            else:
-                pass
+                tuple(self.audio_weight(channel) for channel in range(self.n_vq)),
+                self.config.text_pad_idx,
+                tuple(self.config.prism_input_rvq_channels),
+                decode_target=decode_target,
+            )
         else:
             pass
+        text = inputs.item_kind.eq(0)
+        active = text & inputs.rows[:, 0].ne(self.config.text_pad_idx)
         hidden = self.transformer.embed_tokens(
             inputs.rows[:, 0].masked_fill(~active, 0)
         ) * active.unsqueeze(-1)
@@ -385,6 +390,15 @@ class MossTTSMoESGLangModel(nn.Module):
     def rvq_feedback(
         self, codes: torch.Tensor, mask: torch.Tensor, heads: tuple[int, ...]
     ) -> torch.Tensor:
+        if codes.is_cuda:
+            return feedback_embeddings(
+                codes,
+                mask,
+                tuple(self.audio_weight(head - 1) for head in heads),
+                tuple(head - 1 for head in heads),
+            )
+        else:
+            pass
         delta = None
         for head in heads:
             embedding = F.embedding(
@@ -427,6 +441,10 @@ class MossTTSMoESGLangModel(nn.Module):
             pass
         if self.decode_inputs is not None and forward_batch.forward_mode.is_decode():
             inputs = self.decode_inputs.for_batch(input_ids.numel())
+            if self.stop_head_stream is not None:
+                return self.decode_with_feedback(inputs, positions, forward_batch)
+            else:
+                pass
         else:
             pass
         assert inputs is not None
@@ -548,6 +566,206 @@ class MossTTSMoESGLangModel(nn.Module):
         else:
             pass
         self.loaded_checkpoint_tensors = frozenset(seen)
+
+    def decode_with_feedback(self, inputs, positions, forward_batch):
+        """Carry a layer's rounded residual into the next norm and sample directly into the frame."""
+        buffers = self.decode_inputs
+        hidden = self.prepare_inputs(inputs, decode_target=True)
+        prepared = None
+        seam_count = 0
+        rows = hidden.shape[0]
+        frames = hidden.new_empty((rows, self.n_vq), dtype=torch.long)
+        stop_logits = None
+        incoming = None
+        accumulated = None
+        block_input = None
+        cache_slot = 0
+        units = self.topology.execution_units
+        for index, unit in enumerate(units):
+            repeats = (
+                unit.kind == "loop"
+                and index > 0
+                and units[index - 1].kind == "loop"
+                and units[index - 1].index == unit.index
+            )
+            if repeats:
+                residual, extra = block_input, accumulated
+            else:
+                block_input = hidden
+                accumulated = incoming
+                residual, extra = incoming, None
+            for layer_index in range(unit.layer_start, unit.layer_stop):
+                layer = self.transformer.layers[layer_index]
+                norm = (
+                    layer.post_attention_layernorm
+                    if layer.mlp_only
+                    else layer.input_layernorm
+                )
+                if prepared is not None:
+                    normalized, residual = prepared
+                    prepared = None
+                elif residual is None:
+                    normalized, residual = norm(hidden), hidden
+                else:
+                    normalized, residual = residual_rmsnorm(
+                        hidden, residual, norm, extra=extra
+                    )
+                extra = None
+                if not layer.mlp_only:
+                    layer.self_attn.attn.layer_id = cache_slot
+                    cache_slot += 1
+                    attention = layer.self_attn(positions, normalized, forward_batch)
+                    normalized, residual = residual_rmsnorm(
+                        attention, residual, layer.post_attention_layernorm
+                    )
+                else:
+                    pass
+                hidden = (
+                    layer.mlp(normalized)
+                    if isinstance(layer.mlp, MossTTSMoESparseBlock)
+                    else layer.mlp(normalized, forward_batch)
+                )
+            heads = unit.rvq_heads
+            if not heads:
+                hidden = hidden + residual
+                incoming = None
+            else:
+                prediction_norm = self.prediction_norms[
+                    self.topology.prediction_norm_index_by_execution_unit[index]
+                ]
+                wide = (
+                    hidden.new_empty(hidden.shape, dtype=torch.float32)
+                    if 1 in heads
+                    else None
+                )
+                normalized, hidden = residual_rmsnorm(
+                    hidden, residual, prediction_norm, wide=wide
+                )
+                if wide is not None:
+                    stop_input = wide
+                    self.stop_head_stream.wait_stream(torch.cuda.current_stream())
+                    with (
+                        torch.cuda.stream(self.stop_head_stream),
+                        torch.autocast("cuda", enabled=False),
+                    ):
+                        stop_logits = F.linear(
+                            stop_input, self.stop_head.weight.float()
+                        )
+                else:
+                    pass
+                logits = [self.audio_lm_heads[h - 1](normalized) for h in heads]
+                first, end = heads[0] - 1, heads[-1]
+                weights = (
+                    tuple(self.audio_weight(h - 1) for h in heads)
+                    if index + 1 < len(units)
+                    else ()
+                )
+                incoming = torch.empty_like(hidden) if weights else None
+                seam = ()
+                if (
+                    weights
+                    and hidden.shape[1] == 2048
+                    and hidden.dtype == torch.bfloat16
+                    and self.transformer.layers[units[index + 1].layer_start].mlp_only
+                ):
+                    next_unit = units[index + 1]
+                    layer = self.transformer.layers[next_unit.layer_start]
+                    norm = (
+                        layer.post_attention_layernorm
+                        if layer.mlp_only
+                        else layer.input_layernorm
+                    )
+                    summed, normalized_next = torch.empty_like(
+                        hidden
+                    ), torch.empty_like(hidden)
+                    seam = (hidden, norm.weight, summed, normalized_next)
+                    if (
+                        unit.kind == next_unit.kind == "loop"
+                        and unit.index == next_unit.index
+                    ):
+                        seam += (block_input,)
+                        if (
+                            self.topology.reapply_rvq_conditioning_in_loop
+                            and accumulated is not None
+                        ):
+                            seam += (accumulated,)
+                        else:
+                            pass
+                    else:
+                        pass
+                    prepared = normalized_next, summed
+                    seam_count += 1
+                else:
+                    pass
+                sample_seeded_fused(
+                    (
+                        torch.stack(logits, dim=1)
+                        if len(heads) > 1
+                        else logits[0][:, None, :]
+                    ),
+                    temperature=buffers.temperature[:rows],
+                    top_p=buffers.top_p[:rows],
+                    top_k=buffers.top_k[:rows],
+                    seeds=buffers.seeds[:rows],
+                    positions=buffers.positions[:rows],
+                    repetition_penalty=buffers.penalty[:rows],
+                    history=buffers.history[:rows, first:end],
+                    position_offset=first,
+                    frames=frames[:, first:end],
+                    feedback=incoming,
+                    weights=weights,
+                    arrivals=buffers.arrivals,
+                    update_history=True,
+                )
+                if seam:
+                    seam_hidden = hidden
+                    if len(seam) >= 5:
+                        seam_hidden = seam_hidden + seam[4]
+                    else:
+                        pass
+                    if len(seam) == 6:
+                        incoming.copy_(seam[5] + incoming)
+                    else:
+                        pass
+                    summed = seam_hidden + incoming
+                    seam[2].copy_(summed)
+                    seam[3].copy_(norm(summed))
+                else:
+                    pass
+            if (
+                unit.kind == "loop"
+                and index + 1 < len(units)
+                and units[index + 1].kind == "loop"
+                and units[index + 1].index == unit.index
+            ):
+                if prepared is not None:
+                    accumulated = incoming
+                elif self.topology.reapply_rvq_conditioning_in_loop:
+                    if incoming is not None:
+                        accumulated = (
+                            incoming if accumulated is None else accumulated + incoming
+                        )
+                    else:
+                        pass
+                else:
+                    accumulated = incoming
+            else:
+                pass
+        if seam_count and not self.reported_seams:
+            import logging
+
+            logging.getLogger(__name__).info(
+                "MOSS-TTS MoE native seam normalization at %d decode sites",
+                seam_count,
+            )
+            self.reported_seams = True
+        else:
+            pass
+        assert stop_logits is not None
+        torch.cuda.current_stream().wait_stream(self.stop_head_stream)
+        return LogitsProcessorOutput(
+            next_token_logits=stop_logits, customized_info={"audio_codes": frames}
+        )
 
 
 class MoEAttentionSlot(nn.Module):

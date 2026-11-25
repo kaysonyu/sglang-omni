@@ -34,6 +34,7 @@ MAX_REFERENCE_SECONDS = 100.0
 class MossAudioReference:
     source: str | bytes
     content_key: str | None
+    waveform: torch.Tensor | None = None
 
 
 class MossReferenceEncodeHook(
@@ -120,26 +121,16 @@ class MossReferenceEncodeHook(
         with torch.cuda.stream(self.stream):
             waveforms: list[tuple[torch.Tensor, int]] = []
             for item in unique.values():
-                waveform = load_audio(
-                    item.source,
-                    source_name="MOSS-TTS reference",
-                    target_sample_rate=self.audio_encoder.sample_rate,
-                    mono=self.audio_encoder.number_channels == 1,
+                assert item.waveform is not None
+                waveforms.append((item.waveform, self.audio_encoder.sample_rate))
+            if self.stream is not None:
+                encoded = self.audio_encoder.encode_prepared_waveforms(
+                    [waveform for waveform, _ in waveforms], num_quantizers=self.n_vq
                 )
-                duration_seconds = waveform.shape[-1] / self.audio_encoder.sample_rate
-                if duration_seconds > MAX_REFERENCE_SECONDS:
-                    raise ValueError(
-                        f"reference audio is {duration_seconds:.1f}s long, "
-                        f"limit is {MAX_REFERENCE_SECONDS:.0f}s"
-                    )
-                else:
-                    pass
-                waveforms.append(
-                    (torch.from_numpy(waveform), self.audio_encoder.sample_rate)
+            else:
+                encoded = self.audio_encoder.encode_waveforms(
+                    waveforms, num_quantizers=self.n_vq
                 )
-            encoded = self.audio_encoder.encode_waveforms(
-                waveforms, num_quantizers=self.n_vq
-            )
         codes_by_input = dict(zip(unique, encoded, strict=True))
         return [codes_by_input[identifier] for identifier in identifiers]
 
@@ -161,6 +152,8 @@ class MossReferenceEncoder(
         max_items: int,
         max_bytes: int,
     ) -> None:
+        self.sample_rate: int = audio_encoder.sample_rate
+        self.number_channels: int = audio_encoder.number_channels
         super().__init__(
             MossReferenceEncodeHook(
                 audio_encoder,
@@ -186,13 +179,41 @@ class MossReferenceEncoder(
             pass
 
     def encode_leader(self, item: MossAudioReference) -> torch.Tensor:
+        # note (Zhang Yiyang): Prepare cache misses while the encoder handles earlier requests.
+        waveform = load_audio(
+            item.source,
+            source_name="MOSS-TTS reference",
+            target_sample_rate=self.sample_rate,
+            mono=self.number_channels == 1,
+        )
+        duration_seconds = waveform.shape[-1] / self.sample_rate
+        if duration_seconds > MAX_REFERENCE_SECONDS:
+            raise ValueError(
+                f"reference audio is {duration_seconds:.1f}s long, "
+                f"limit is {MAX_REFERENCE_SECONDS:.0f}s"
+            )
+        else:
+            pass
+        tensor = torch.from_numpy(waveform)
+        if self.hook.stream is not None:
+            with torch.cuda.stream(self.hook.stream):
+                tensor = self.hook.audio_encoder.prepare_waveform(
+                    tensor, self.sample_rate, pin_upload=True
+                )
+        else:
+            pass
+        prepared = MossAudioReference(
+            source=item.source,
+            content_key=item.content_key,
+            waveform=tensor,
+        )
         assert self.batch_queue is not None
         future: concurrent.futures.Future[torch.Tensor] = concurrent.futures.Future()
         with self.lock:
             if self.closed:
                 raise RuntimeError("MOSS-TTS reference encoder is closed")
             else:
-                self.batch_queue.put((item, future))
+                self.batch_queue.put((prepared, future))
         return future.result(timeout=self.timeout_s)
 
     def encode(self, source: str | os.PathLike[str]) -> torch.Tensor:

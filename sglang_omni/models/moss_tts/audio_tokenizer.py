@@ -43,6 +43,8 @@ from sglang_omni.models.moss_tts.attention import (
     validate_attention_backend,
     warmup_packed_attention,
 )
+from sglang_omni.models.moss_tts.encoder_kernels import scaled_residual_layer_norm
+from sglang_omni.models.moss_tts.quantizer_kernels import fused_lfq_supported
 from sglang_omni.models.moss_tts.vocoder_kernels import (
     scaled_residual_add,
     streaming_layer_norm,
@@ -470,6 +472,7 @@ class MossAudioTokenizerTransformer(MossAudioTokenizerStreamingModule):
         self.positional_embedding = positional_embedding
         self.positional_scale = float(positional_scale)
         self.max_period = float(max_period)
+        self.fold_residual_layer_norm = False
 
     @classmethod
     def from_module(
@@ -544,6 +547,27 @@ class MossAudioTokenizerTransformer(MossAudioTokenizerStreamingModule):
                 dtype=x.dtype,
             )
             x = x + self.positional_scale * pos_emb
+        else:
+            pass
+        if self.fold_residual_layer_norm and execution_context is None:
+            # note (zhaochenyang20): each LayerScale residual feeds the LayerNorm right after it, so one kernel writes the residual and the next projection's input.
+            residual = x
+            normalized = self.layers[0].norm1(x)
+            for layer, next_layer in zip(self.layers, [*self.layers[1:], None]):
+                update = layer.self_attn(normalized, **kwargs)
+                residual, normalized = scaled_residual_layer_norm(
+                    residual, update, layer.layer_scale_1.scale, layer.norm2
+                )
+                update = layer.ffn(normalized)
+                if next_layer is None:
+                    x = scaled_residual_add(
+                        residual, update, layer.layer_scale_2.scale, residual.dtype
+                    )
+                else:
+                    residual, normalized = scaled_residual_layer_norm(
+                        residual, update, layer.layer_scale_2.scale, next_layer.norm1
+                    )
+            return x
         else:
             pass
         if execution_context is not None:
@@ -1438,6 +1462,38 @@ class ResidualLFQ(nn.Module):
             )
 
     @torch.no_grad()
+    def encode_codes(
+        self,
+        z: torch.Tensor,
+        input_lengths: torch.Tensor,
+        num_quantizers: int | None,
+    ) -> torch.Tensor:
+        """Encode reference codes without reconstructing unused quantized features."""
+        with torch.autocast(device_type="cuda", enabled=False):
+            z = self.input_proj(z.float()).float()
+            batch_size, _, max_time = z.shape
+            mask = torch.arange(max_time, device=z.device).expand(
+                batch_size, max_time
+            ) < input_lengths.unsqueeze(1)
+            residual = z.clone()
+            indices = []
+            count = (
+                self.num_quantizers if num_quantizers is None else int(num_quantizers)
+            )
+            if not 0 < count <= self.num_quantizers:
+                raise ValueError(
+                    f"num_quantizers must be in [1, {self.num_quantizers}], got {count}"
+                )
+            else:
+                pass
+            update_mask = mask.unsqueeze(1)
+            for quantizer in self.quantizers[:count]:
+                current, current_indices = quantizer(residual * update_mask)
+                residual -= current * update_mask
+                indices.append(current_indices)
+            return torch.stack(indices)
+
+    @torch.no_grad()
     def decode_codes(self, codes: torch.Tensor) -> torch.Tensor:
         with torch.autocast(device_type=codes.device.type, enabled=False):
             if codes.ndim != 3:
@@ -1734,11 +1790,8 @@ class MossAudioTokenizerEncoder(nn.Module):
                 lengths_cpu = [
                     length // int(stage.downsample_ratio) for length in lengths_cpu
                 ]
-        _, codes, code_lengths = self.quantizer(
-            hidden.float(),
-            lengths,
-            num_quantizers,
-        )
+        codes = self.quantizer.encode_codes(hidden.float(), lengths, num_quantizers)
+        code_lengths = lengths
         max_valid_length = max(lengths_cpu, default=0)
         return MossAudioTokenizerEncoderOutput(
             audio_codes=codes[:, :, :max_valid_length],
@@ -1765,6 +1818,24 @@ class MossAudioEncoder:
         self.number_channels = int(
             getattr(model, "number_channels", getattr(config, "number_channels", 1))
         )
+
+    def enable_fused_encoder_norms(self) -> bool:
+        if not fused_lfq_supported(torch.device(self.device)):
+            return False
+        else:
+            pass
+        for transformer in self.model.encoder.modules():
+            if isinstance(transformer, MossAudioTokenizerTransformer):
+                transformer.fold_residual_layer_norm = all(
+                    isinstance(layer.norm1, nn.LayerNorm)
+                    and isinstance(layer.norm2, nn.LayerNorm)
+                    and isinstance(layer.layer_scale_1, LayerScale)
+                    and isinstance(layer.layer_scale_2, LayerScale)
+                    for layer in transformer.layers
+                )
+            else:
+                pass
+        return True
 
     def encode_paths(
         self,
@@ -1827,6 +1898,11 @@ class MossAudioEncoder:
             self.prepare_waveform(waveform, sample_rate)
             for waveform, sample_rate in waveforms
         ]
+        return self.encode_prepared_waveforms(prepared, num_quantizers=num_quantizers)
+
+    def encode_prepared_waveforms(
+        self, prepared: list[torch.Tensor], *, num_quantizers: int
+    ) -> list[torch.Tensor]:
         with torch.inference_mode():
             encoded = self.model.batch_encode(
                 prepared,
@@ -1851,6 +1927,8 @@ class MossAudioEncoder:
         self,
         waveform: torch.Tensor,
         sample_rate: int,
+        *,
+        pin_upload: bool = False,
     ) -> torch.Tensor:
         if waveform.ndim == 1:
             waveform = waveform.unsqueeze(0)
@@ -1898,6 +1976,12 @@ class MossAudioEncoder:
             pass
         if self.number_channels == 1:
             waveform = waveform.squeeze(0)
+        else:
+            pass
+        if pin_upload and waveform.device.type == "cpu":
+            return waveform.pin_memory().to(
+                device=self.device, dtype=torch.float32, non_blocking=True
+            )
         else:
             pass
         return waveform.to(device=self.device, dtype=torch.float32)
@@ -2021,6 +2105,7 @@ def load_moss_audio_encoder(
     device: str | torch.device,
     compute_dtype: torch.dtype | None = None,
     attention_backend: str = AUTO_ATTENTION_BACKEND,
+    should_normalize_loudness: bool = True,
 ) -> MossAudioEncoder:
     """Load only encoder/quantizer weights without executing checkpoint code."""
 
@@ -2061,7 +2146,9 @@ def load_moss_audio_encoder(
         model.encoder_dtype,
         model.compute_dtype,
     )
-    return MossAudioEncoder(model, device=str(device))
+    return MossAudioEncoder(
+        model, device=str(device), should_normalize_loudness=should_normalize_loudness
+    )
 
 
 @dataclass(kw_only=True)

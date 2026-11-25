@@ -321,6 +321,8 @@ class OmniSchedulerArguments(TypedDict, Generic[RequestDataT], total=False):
     prefill_coalesce_when_idle: bool
     prefill_coalesce_requires_pending_builds: bool
     prefill_coalesce_after_builds_during_decode: bool
+    prefill_coalesce_notice_anchor: bool
+    prefill_coalesce_notice_wait_ms: float
     request_build_max_workers: int
     request_build_max_pending: int | None
     early_request_builds: bool
@@ -365,6 +367,9 @@ class OmniScheduler(Generic[RequestDataT]):
     speculative_steps_since_plain: int = 0
     decode_batch_states: dict[Literal["plain", "spec"], DecodeBatchState] | None = None
 
+    reuse_decode_snapshot = False
+    prefill_coalesce_notice_anchor: bool = False
+
     def __init__(
         self,
         tp_worker: ModelWorker,
@@ -404,6 +409,8 @@ class OmniScheduler(Generic[RequestDataT]):
         prefill_coalesce_when_idle: bool = False,
         prefill_coalesce_requires_pending_builds: bool = False,
         prefill_coalesce_after_builds_during_decode: bool = False,
+        prefill_coalesce_notice_anchor: bool = False,
+        prefill_coalesce_notice_wait_ms: float = 0.0,
         request_build_max_workers: int = 1,
         request_build_max_pending: int | None = None,
         early_request_builds: bool = False,
@@ -561,6 +568,24 @@ class OmniScheduler(Generic[RequestDataT]):
         self.prefill_coalesce_after_builds_during_decode = bool(
             prefill_coalesce_after_builds_during_decode
         )
+        self.prefill_coalesce_notice_anchor = (
+            prefill_coalesce_notice_anchor and requests > 1 and wait_ms > 0
+        )
+        self.prefill_coalesce_notice_wait_s = prefill_coalesce_notice_wait_ms / 1e3
+        # note (Zhang Yiyang): The stage thread appends notices; only the scheduler thread owns the batching window.
+        self.received_prefill_notices: deque[tuple[str, float]] = deque()
+        self.prefill_notices: dict[str, float] = {}
+        # No notice anchors a hold before the first input pass after a prefill launch, the first moment a payload could join the next group.
+        self.prefill_notice_floor_s = float("-inf")
+        self.should_raise_prefill_notice_floor = False
+        self.prefill_notice_cutoff_s: float | None = None
+        self.has_logged_prefill_notice_anchor = False
+        if self.prefill_coalesce_notice_anchor:
+            logger.info(
+                f"Prefill coalescing anchors each hold at upstream prefill notices: the {wait_ms:g} ms window opens at the earliest live notice or queued request, never before the first input pass after the last prefill launch, and once it expires the hold waits up to {prefill_coalesce_notice_wait_ms:g} ms more for requests noticed by then"
+            )
+        else:
+            pass
 
         # Token / memory info (upstream reads from tp_worker.get_worker_info)
         mr = tp_worker.model_runner
@@ -1527,6 +1552,20 @@ class OmniScheduler(Generic[RequestDataT]):
         else:
             pass
         received_request_ids = [payload.request_id for payload in recv_reqs]
+        if self.prefill_coalesce_notice_anchor:
+            now_s = time.perf_counter()
+            if self.should_raise_prefill_notice_floor:
+                self.prefill_notice_floor_s = now_s
+                self.should_raise_prefill_notice_floor = False
+            else:
+                pass
+            # note (Zhang Yiyang): Drain notices before payloads so each arriving request can consume its anchor.
+            if self.received_prefill_notices:
+                self.refresh_prefill_notices(now_s)
+            else:
+                pass
+        else:
+            pass
         ordinary_payloads: list[StagePayload] = []
         submitted_build = False
         for payload in recv_reqs:
@@ -2170,9 +2209,14 @@ class OmniScheduler(Generic[RequestDataT]):
                 stage=None,
                 event_name="scheduler_queue_enter",
             )
+            enqueue_s = time.perf_counter()
+            if self.prefill_coalesce_notice_anchor:
+                enqueue_s = self.take_prefill_notice_anchor(req_id, enqueue_s)
+            else:
+                pass
             req._coalesce_enqueue_t = (
-                time.perf_counter()
-            )  # noqa: leading-underscore  # upstream spelling, or the public name is already taken
+                enqueue_s  # noqa: leading-underscore  # upstream request timestamp
+            )
             req._omni_terminal_claimed = False  # noqa: leading-underscore  # upstream spelling, or the public name is already taken
             req.omni_data = req_data  # noqa: leading-underscore  # upstream spelling, or the public name is already taken
             self.waiting_queue.append(req)
@@ -2850,7 +2894,83 @@ class OmniScheduler(Generic[RequestDataT]):
             (enqueue_s for enqueue_s in enqueue_times_s if enqueue_s is not None),
             default=now_s,
         )
-        return now_s - oldest_enqueue_s < self.prefill_coalesce_wait_s
+        if not self.prefill_coalesce_notice_anchor:
+            return now_s - oldest_enqueue_s < self.prefill_coalesce_wait_s
+        else:
+            pass
+        self.refresh_prefill_notices(now_s)
+        notice_times_s = [
+            max(notice_s, self.prefill_notice_floor_s)
+            for notice_s in self.prefill_notices.values()
+        ]
+        oldest_s = min([oldest_enqueue_s, *notice_times_s])
+        if now_s - oldest_s < self.prefill_coalesce_wait_s:
+            self.prefill_notice_cutoff_s = None
+            return True
+        elif self.prefill_notice_cutoff_s is None:
+            # note (zhaochenyang20): the window's members are the requests noticed by the first check that finds it expired; a cutoff at oldest + T would drop the ones that land in the scheduler's lag past it, which shrank replayed c16 groups by 11%.
+            self.prefill_notice_cutoff_s = now_s
+        else:
+            pass
+        return now_s - oldest_s < (
+            self.prefill_coalesce_wait_s + self.prefill_coalesce_notice_wait_s
+        ) and any(
+            notice_s <= self.prefill_notice_cutoff_s for notice_s in notice_times_s
+        )
+
+    def note_prefill_notice(self, request_id: str, notice_s: float) -> None:
+        if self.prefill_coalesce_notice_anchor:
+            self.received_prefill_notices.append((request_id, notice_s))
+        else:
+            pass
+
+    def take_prefill_notice_anchor(self, request_id: str, enqueue_s: float) -> float:
+        """Return the hold anchor of a request queuing now: its live notice, else its enqueue time."""
+        notice_s = self.prefill_notices.pop(request_id, None)
+        if notice_s is None or not self.is_live_prefill_notice(notice_s, enqueue_s):
+            return enqueue_s
+        else:
+            pass
+        anchor_s = min(max(notice_s, self.prefill_notice_floor_s), enqueue_s)
+        if not self.has_logged_prefill_notice_anchor:
+            self.has_logged_prefill_notice_anchor = True
+            logger.info(
+                f"Prefill coalescing anchored request {request_id} at its prefill notice, {(enqueue_s - anchor_s) * 1e3:.2f} ms before its payload queued"
+            )
+        else:
+            pass
+        return anchor_s
+
+    def is_live_prefill_notice(self, notice_s: float, now_s: float) -> bool:
+        return now_s - max(notice_s, self.prefill_notice_floor_s) < (
+            self.prefill_coalesce_wait_s + self.prefill_coalesce_notice_wait_s
+        )
+
+    def refresh_prefill_notices(self, now_s: float) -> None:
+        """Take the notices the stage received, then drop those that can no longer anchor or extend a hold."""
+        received = self.received_prefill_notices
+        while received:
+            request_id, notice_s = received.popleft()
+            with self.request_admission_lock:
+                is_received = (
+                    request_id in self.completed_request_ids
+                    or request_id in self.pending_request_builds
+                    or request_id in self.pending_request_admissions
+                    or request_id in self.deferred_request_payloads
+                )
+            # note (Zhang Yiyang): A notice that trails its payload must not reopen a hold.
+            if not is_received and self.find_request_data(request_id) is None:
+                self.prefill_notices[request_id] = notice_s
+            else:
+                pass
+        for request_id, notice_s in list(self.prefill_notices.items()):
+            if (
+                request_id in self.aborted_request_ids
+                or not self.is_live_prefill_notice(notice_s, now_s)
+            ):
+                self.prefill_notices.pop(request_id)
+            else:
+                pass
 
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
         if not self.enable_plain_fallback:
@@ -2882,7 +3002,7 @@ class OmniScheduler(Generic[RequestDataT]):
         # so the coalesce hold-off returns an empty plan rather than None.
         waiting = self.prefill_coalesce_waiting_requests(running_batch)
         if waiting is None:
-            return _Upstream.get_new_batch_prefill(self, running_batch)
+            return self.release_coalesced_prefill(running_batch)
         else:
             pass
         now = time.perf_counter()
@@ -2901,7 +3021,19 @@ class OmniScheduler(Generic[RequestDataT]):
                 self.admit_imminent_request_builds()
             else:
                 pass
-            return _Upstream.get_new_batch_prefill(self, running_batch)
+            return self.release_coalesced_prefill(running_batch)
+
+    def release_coalesced_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
+        plan = _Upstream.get_new_batch_prefill(self, running_batch)
+        if self.prefill_coalesce_notice_anchor:
+            self.prefill_notice_cutoff_s = None
+            if plan.batch_to_run is not None:
+                self.should_raise_prefill_notice_floor = True
+            else:
+                pass
+        else:
+            pass
+        return plan
 
     def admit_imminent_request_builds(self) -> None:
         """Give a releasing prefill the builds that finish within the wait bound.
@@ -5123,7 +5255,11 @@ class OmniScheduler(Generic[RequestDataT]):
                 else:
                     prev_pending = self.async_pending
                     self.async_pending = PendingDecode(
-                        batch=batch.copy(),
+                        batch=(
+                            pending_step.schedule_batch
+                            if self.reuse_decode_snapshot and pending_step is not None
+                            else batch.copy()
+                        ),
                         scheduler_output=sched_output,
                         device_step=pending_step,
                     )

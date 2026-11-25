@@ -52,14 +52,19 @@ def test_ogg_vorbis_decodes_as_the_reference_loader() -> None:
 @pytest.mark.parametrize(
     "subtype", ["PCM_U8", "PCM_16", "PCM_32", "FLOAT", "DOUBLE", "ULAW", "ALAW"]
 )
-def test_every_wav_the_parser_read_decodes_unchanged(subtype: str) -> None:
+@pytest.mark.parametrize("downmix", [False, True])
+def test_every_wav_the_parser_read_decodes_unchanged(
+    subtype: str, downmix: bool
+) -> None:
     data = encode_audio(tone(2), "WAV", subtype, SAMPLE_RATE)
 
-    decoded, sample_rate = decode_audio_bytes(data)
-    parsed, parsed_rate = parse_wav_bytes(data)
+    decoded, sample_rate = sf.read(io.BytesIO(data), dtype="float32", always_2d=True)
+    parsed, parsed_rate = parse_wav_bytes(data, downmix=downmix)
 
     assert sample_rate == parsed_rate == SAMPLE_RATE
-    np.testing.assert_array_equal(decoded, parsed)
+    expected = decoded.mean(axis=1) if downmix else decoded.T
+    np.testing.assert_array_equal(expected, parsed)
+    assert parsed.flags.c_contiguous
 
 
 @pytest.mark.parametrize("sample_rate", [0, 2**31])
@@ -154,3 +159,11 @@ def test_pyav_float_audio_above_full_scale_keeps_its_amplitude() -> None:
 
     assert sample_rate == 8_000
     np.testing.assert_array_equal(decoded, source)
+
+
+@pytest.mark.parametrize("field_offset,field_format", [(10, "<H"), (12, "<I")])
+def test_wav_parser_rejects_zero_channels_or_sample_rate(field_offset, field_format):
+    data = bytearray(encode_audio(tone(2), "WAV", "PCM_16", SAMPLE_RATE))
+    struct.pack_into(field_format, data, data.index(b"fmt ") + field_offset, 0)
+    with pytest.raises(ValueError, match="Invalid WAV channels or sample rate"):
+        parse_wav_bytes(bytes(data), downmix=False)

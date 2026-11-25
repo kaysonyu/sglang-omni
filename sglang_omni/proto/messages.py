@@ -311,6 +311,28 @@ class AbortMessage:
         return cls(request_id=d["request_id"])
 
 
+@dataclass(kw_only=True)
+class PrefillNoticeMessage:
+    """Tell the next stage that a request's payload follows, before it is built."""
+
+    request_id: str
+    from_stage: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "type": "prefill_notice",
+            "request_id": self.request_id,
+            "from_stage": self.from_stage,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Mapping[str, object]) -> "PrefillNoticeMessage":
+        return cls(
+            request_id=require_str(d.get("request_id"), "request_id"),
+            from_stage=require_str(d.get("from_stage"), "from_stage"),
+        )
+
+
 @dataclass
 class CompleteMessage:
     """Notify coordinator that a request completed (or failed)."""
@@ -537,6 +559,7 @@ def parse_message(
     | KVTransferPrepareMessage
     | KVTransferReadyMessage
     | AbortMessage
+    | PrefillNoticeMessage
     | CompleteMessage
     | StreamMessage
     | SubmitMessage
@@ -559,6 +582,8 @@ def parse_message(
         return KVTransferReadyMessage.from_dict(d)
     elif msg_type == "abort":
         return AbortMessage.from_dict(d)
+    elif msg_type == "prefill_notice":
+        return PrefillNoticeMessage.from_dict(d)
     elif msg_type == "complete":
         return CompleteMessage.from_dict(d)
     elif msg_type == "stream":

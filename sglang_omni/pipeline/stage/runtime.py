@@ -16,6 +16,7 @@ import logging
 import os
 import queue as _queue_mod
 import threading
+import time
 from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -62,13 +63,14 @@ from sglang_omni.proto import (
     StreamMessage,
     SubmitMessage,
 )
-from sglang_omni.proto.messages import StreamChunkBatchMessage
+from sglang_omni.proto.messages import PrefillNoticeMessage, StreamChunkBatchMessage
 from sglang_omni.proto.request import RoutedPayloads
 from sglang_omni.proto.session import SessionOperation, find_session_operation
 from sglang_omni.relay.base import Relay
 from sglang_omni.scheduling.message import (
     IncomingMessage,
     OutgoingMessage,
+    PrefillNoticeReceiver,
     ResultOwningScheduler,
     StageScheduler,
 )
@@ -171,6 +173,9 @@ class Stage:
         # Resolved once, so stages whose scheduler owns nothing route as before.
         self.result_owner = (
             scheduler if isinstance(scheduler, ResultOwningScheduler) else None
+        )
+        self.prefill_notice_receiver = (
+            scheduler if isinstance(scheduler, PrefillNoticeReceiver) else None
         )
         self.project_payload = project_payload or {}
         self.stream_targets = stream_targets or []
@@ -543,6 +548,7 @@ class Stage:
             | DataAckMessage
             | DataReadyMessage
             | StreamChunkBatchMessage
+            | PrefillNoticeMessage
             | FreezeGCMessage
             | ProfilerStartMessage
             | ProfilerStopMessage
@@ -557,6 +563,13 @@ class Stage:
             self.schedule_receive_task(msg)
         elif isinstance(msg, StreamChunkBatchMessage):
             self.schedule_stream_chunk_batch(msg)
+        elif isinstance(msg, PrefillNoticeMessage):
+            if self.prefill_notice_receiver is not None:
+                self.prefill_notice_receiver.note_prefill_notice(
+                    msg.request_id, time.perf_counter()
+                )
+            else:
+                pass
         elif isinstance(msg, FreezeGCMessage):
             gc.freeze()
         elif isinstance(msg, ProfilerStartMessage):
@@ -1568,6 +1581,41 @@ class Stage:
                                 )
                         elif out.type == "error":
                             await self.send_failure(out.request_id, str(out.data))
+                        elif out.type == "prefill_notice":
+                            if not out.target:
+                                raise RuntimeError(
+                                    f"Stage {self.name}: prefill notice requires a target"
+                                )
+                            else:
+                                pass
+                            target = self.resolve_target_instance(
+                                out.request_id, out.target
+                            )
+                            endpoint = self.endpoints.get(target)
+                            if endpoint is None:
+                                raise RuntimeError(
+                                    f"Stage {self.name}: no endpoint configured for target {target!r}"
+                                )
+                            else:
+                                pass
+                            notice = PrefillNoticeMessage(
+                                request_id=out.request_id, from_stage=self.name
+                            )
+                            if target in self.same_process_targets:
+                                if self.local_dispatcher is None:
+                                    raise RuntimeError(
+                                        f"Stage {self.name}: same-process target {target!r} requires a local dispatcher"
+                                    )
+                                else:
+                                    pass
+                                receiver = self.local_dispatcher.get_stage(
+                                    self.name, target
+                                )
+                                await receiver.handle_message(notice)
+                            else:
+                                await self.control_plane.send_to_stage(
+                                    target, endpoint, notice
+                                )
                         elif out.type == "wakeup":
                             return
                         else:

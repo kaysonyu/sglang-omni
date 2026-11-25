@@ -89,6 +89,7 @@ def test_load_audio_falls_back_when_torchcodec_imports_but_cannot_decode(
 
 def test_load_audio_falls_back_when_torchcodec_is_unavailable(monkeypatch) -> None:
     monkeypatch.setattr(audio, "check_torchcodec_ready", lambda: False)
+    monkeypatch.setattr(audio, "is_riff_wav", lambda data: False)
 
     samples = load_audio(wav_bytes(), mono=False)
 
@@ -293,6 +294,38 @@ def test_load_audio_fast_path_matches_torchaudio_stereo(monkeypatch) -> None:
     slow = load_audio(wav)
 
     np.testing.assert_allclose(fast, slow, atol=1e-6)
+
+
+@pytest.mark.parametrize("num_channels", [1, 2])
+@pytest.mark.parametrize("from_path", [False, True], ids=["bytes", "path"])
+def test_load_audio_channel_preserving_fast_path_matches_torchaudio(
+    monkeypatch, tmp_path, num_channels: int, from_path: bool
+) -> None:
+    sample_rate = 24000
+    t = np.arange(sample_rate // 10) / sample_rate
+    channels = [np.sin(2 * np.pi * frequency * t) for frequency in (440.0, 660.0)]
+    frames = (np.stack(channels[:num_channels], axis=1) * 32767).astype("<i2")
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav_file:
+        wav_file.setnchannels(num_channels)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(frames.tobytes())
+    source = buffer.getvalue()
+    if from_path:
+        path = tmp_path / "reference.wav"
+        path.write_bytes(source)
+        source = str(path)
+    else:
+        pass
+
+    fast = load_audio(source, target_sample_rate=48000, mono=False)
+
+    monkeypatch.setattr(audio, "is_riff_wav", lambda data: False)
+    slow = load_audio(source, target_sample_rate=48000, mono=False)
+
+    assert fast.shape == slow.shape == (num_channels, 4800)
+    np.testing.assert_array_equal(fast, slow)
 
 
 def test_load_audio_fast_path_handles_float32_wav() -> None:

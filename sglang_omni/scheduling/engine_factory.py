@@ -88,6 +88,8 @@ class SchedulerExtras(TypedDict, Generic[RequestDataT], total=False):
     request_build_admission_wait_s: float
     prefill_coalesce_requests: int
     prefill_coalesce_wait_ms: float
+    prefill_coalesce_notice_anchor: bool
+    prefill_coalesce_notice_wait_ms: float
     prefill_coalesce_when_idle: bool
     prefill_coalesce_requires_pending_builds: bool
     prefill_coalesce_after_builds_during_decode: bool

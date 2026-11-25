@@ -23,7 +23,15 @@ class IncomingMessage:
 @dataclass
 class OutgoingMessage:
     request_id: str
-    type: Literal["result", "stream", "error", "kv_transfer", "admitted", "wakeup"]
+    type: Literal[
+        "result",
+        "stream",
+        "error",
+        "kv_transfer",
+        "admitted",
+        "prefill_notice",
+        "wakeup",
+    ]
     data: object = None
     target: str | None = None
     metadata: dict[str, object] | None = None
@@ -78,3 +86,10 @@ class ResultOwningScheduler(StageScheduler, Protocol):
     def claim_result(self, result: object, *, terminal: bool) -> bool: ...
 
     def release_result(self, result: object, *, delivered: bool) -> None: ...
+
+
+@runtime_checkable
+class PrefillNoticeReceiver(StageScheduler, Protocol):
+    """A scheduler that times its prefill hold from upstream notices, each stamped with time.perf_counter at receipt."""
+
+    def note_prefill_notice(self, request_id: str, notice_s: float) -> None: ...

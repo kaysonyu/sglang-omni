@@ -26,6 +26,7 @@ from sglang_omni.preprocessing.base import MediaIO
 from sglang_omni.preprocessing.image import ensure_image_list_async
 from sglang_omni.preprocessing.resource_connector import MultiModalResourceConnector
 from sglang_omni.preprocessing.video import ensure_video_list_async
+from sglang_omni.serve.speech_service import SpeechReferenceMediaIO
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="comm names live in /proc")
@@ -152,3 +153,34 @@ def test_file_url_rejection_never_reaches_media_io(tmp_path: Path) -> None:
         connector.load_resource(traversal_url, media_io)
 
     assert media_io.loaded_paths == []
+
+
+def test_cached_local_path_rechecks_file_and_allowlist(tmp_path, monkeypatch):
+    monkeypatch.delenv("SGLANG_OMNI_ALLOWED_LOCAL_MEDIA_PATH", raising=False)
+    first = tmp_path / "first.wav"
+    second = tmp_path / "second.wav"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    link = tmp_path / "ref.wav"
+    link.symlink_to(first)
+    connector = MultiModalResourceConnector()
+    media_io = RecordingMediaIO()
+    for _ in range(2):
+        assert connector.load_local_path(link, media_io) == first
+    assert media_io.loaded_paths == [first, first]
+    link.unlink()
+    link.symlink_to(second)
+    assert connector.load_local_path(link, media_io) == second
+    connector.allowed_local_media_path = tmp_path / "allowed"
+    with pytest.raises(ValueError, match="not within allowed directory"):
+        connector.load_local_path(link, media_io)
+    assert media_io.loaded_paths == [first, first, second]
+
+
+def test_missing_local_reference_keeps_media_error(tmp_path, monkeypatch):
+    monkeypatch.delenv("SGLANG_OMNI_ALLOWED_LOCAL_MEDIA_PATH", raising=False)
+    connector = MultiModalResourceConnector()
+    with pytest.raises(ValueError, match="ref_audio file does not exist:"):
+        connector.load_local_path(
+            tmp_path / "missing.wav", SpeechReferenceMediaIO(param="ref_audio")
+        )

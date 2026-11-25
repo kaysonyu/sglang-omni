@@ -21,6 +21,8 @@ import xxhash
 from numpy.typing import NDArray
 from sglang.utils import LazyImport
 
+from sglang_omni.preprocessing.audio import parse_wav_bytes
+
 current_platform: LazyImport = LazyImport("sglang_omni.platforms", "current_platform")
 
 _DEFAULT_REQUEST_TIMEOUT = 5
@@ -211,13 +213,13 @@ def try_fast_wav_decode(
     data: bytes,
     target_sample_rate: int,
     resample_kwargs: ResampleOptions | None = None,
+    *,
+    mono: bool = True,
 ) -> NDArray[np.float32] | None:
     # Note (akazaakane): Keep unsupported WAV encodings on torchaudio so the fast
     # path never narrows existing format coverage.
-    from sglang_omni.preprocessing.audio import parse_wav_bytes
-
     try:
-        audio, sample_rate = parse_wav_bytes(data)
+        audio, sample_rate = parse_wav_bytes(data, downmix=mono)
     except ValueError:
         return None
     audio = np.ascontiguousarray(audio, dtype=np.float32)
@@ -350,21 +352,30 @@ def load_audio(
     else:
         pass
 
-    if isinstance(source, bytes):
+    wav_data = source if isinstance(source, bytes) else None
+    if (
+        isinstance(source, str)
+        and trim_top_db is None
+        and source.lower().endswith(".wav")
+        and os.path.isfile(source)
+    ):
+        with open(source, "rb") as audio_file:
+            wav_data = audio_file.read()
+    else:
+        pass
+    if wav_data is not None and trim_top_db is None and is_riff_wav(wav_data):
         # Note (akazaakane): The direct WAV/NumPy path avoids torchaudio decoder
-        # startup when mono=True without changing channel-preserving loads.
-        if mono and trim_top_db is None and is_riff_wav(source):
-            fast = try_fast_wav_decode(
-                source, target_sample_rate, resample_kwargs=resample_kwargs
-            )
-            if fast is not None:
-                return fast
-            else:
-                pass
+        # startup.
+        fast = try_fast_wav_decode(
+            wav_data, target_sample_rate, resample_kwargs=resample_kwargs, mono=mono
+        )
+        if fast is not None:
+            return fast
         else:
             pass
-        audio, sample_rate = load_with_torchaudio(source, source_name=source_name)
-    elif isinstance(source, str):
+    else:
+        pass
+    if isinstance(source, (bytes, str)):
         audio, sample_rate = load_with_torchaudio(source, source_name=source_name)
     else:
         raise ValueError(

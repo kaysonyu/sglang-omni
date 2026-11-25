@@ -393,6 +393,10 @@ def test_eos_waits_for_atomic_batch_publication(monkeypatch):
 @pytest.mark.parametrize("direct", [(True, True), (True, False), (False, False)])
 def test_runner_mixed_batches_keep_codes_and_drop_stop_frame(tmp_path, direct):
     runner = GpuCodesRunner.__new__(GpuCodesRunner)
+    runner.token_id_host_bufs = None
+    runner.token_id_host_slot = 0
+    runner.token_id_events = []
+    runner.token_id_event_slot = 0
     runner.model = S(
         config=S(audio_end_token_id=9, audio_assistant_gen_slot_token_id=8),
         batch_inputs=None,
