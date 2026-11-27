@@ -273,11 +273,16 @@ class FactoryArgs(BaseModel):
     max_batch_size: int | None = Field(default=None, ge=1)
     max_batch_wait_ms: float | None = Field(default=None, ge=0)
     enable_async_decode: bool | None = None
+    enable_decode_attention_prologue: bool | None = None
     enable_plain_fallback: bool | None = None
     async_decode_min_batch_size: int | None = Field(default=None, ge=1)
     prefill_drain_below_batch_size: int | None = Field(default=None, ge=0)
     prefill_coalesce_requests: int | None = Field(default=None, ge=0)
     prefill_coalesce_wait_ms: float | None = Field(default=None, gt=0)
+    prefill_coalesce_notice_wait_ms: float | None = Field(
+        default=None, ge=0, allow_inf_nan=False
+    )
+    refill_chunk_count: int | None = Field(default=None, ge=1)
     prefill_coalesce_when_idle: bool | None = None
     prefill_coalesce_requires_pending_builds: bool | None = None
     prefill_coalesce_after_builds_during_decode: bool | None = None

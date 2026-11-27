@@ -1,0 +1,25 @@
+# Supply the checkpoint directory with --model-path.
+config_cls: MossTTSMoEPipelineConfig
+model_path: MOSS-TTS-MoE
+stages:
+  tts_engine:
+    engine:
+      max_running_requests: 64
+      cuda_graph_max_bs: 64
+      max_total_tokens: 131072
+      prefill_attention_backend: flashinfer
+      decode_attention_backend: flashinfer
+      prefill_decode_interval: 1
+    factory:
+      prefill_coalesce_wait_ms: 32.0
+      prefill_coalesce_notice_wait_ms: 12.0
+  vocoder:
+    factory:
+      stream_slots: 64
+      initial_chunk_frames: 4
+      refill_chunk_frames: 10
+      stream_chunk_frames: 25
+      vocoder_cuda_graph_frames:
+      - 4
+      - 10
+      - 25

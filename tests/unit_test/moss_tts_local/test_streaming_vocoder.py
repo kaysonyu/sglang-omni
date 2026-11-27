@@ -316,6 +316,46 @@ def test_stream_metadata_builder() -> None:
     }
 
 
+@pytest.mark.parametrize("prefix_frames", [0, 5])
+def test_repeated_refill_packets_preserve_pcm_prefix_and_slot_reuse(
+    prefix_frames: int,
+) -> None:
+    scheduler = MossTTSLocalStreamingVocoderScheduler(
+        FakeCodec(),
+        n_vq=N_VQ,
+        sample_rate=SAMPLE_RATE,
+        initial_chunk_frames=2,
+        refill_chunk_frames=3,
+        refill_chunk_count=3,
+        stream_chunk_frames=10,
+        vocoder_cuda_graph=False,
+        stream_output_pcm16=False,
+    )
+    rows = make_rows(30, seed=91)
+    for request_id in ("first", "reused"):
+        messages = run_stream(
+            scheduler,
+            rows,
+            request_id=request_id,
+            metadata=make_metadata(audio_prefix_frames=prefix_frames),
+        )
+        chunks = [
+            decode_audio(message.data)
+            for message in messages
+            if message.type == "stream"
+        ]
+        assert [chunk.shape[1] // SAMPLES_PER_FRAME for chunk in chunks] == (
+            [1, 3, 3, 3, 3, 10, 2] if prefix_frames else [2, 3, 3, 3, 10, 9]
+        )
+        expected = reference_waveform(rows[:, 1:])[
+            :, prefix_frames * SAMPLES_PER_FRAME :
+        ]
+        np.testing.assert_array_equal(
+            concat_stream_audio(messages, request_id), expected.numpy()
+        )
+        assert request_id not in scheduler.stream_states
+
+
 def test_stream_concatenates_to_offline_decode(monkeypatch) -> None:
     processor = FakeProcessor()
     scheduler = make_scheduler(

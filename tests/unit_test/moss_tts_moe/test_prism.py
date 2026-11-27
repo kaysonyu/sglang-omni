@@ -12,9 +12,11 @@ from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.sampling.sampling_params import SamplingParams
 from torch import nn
 
+from sglang_omni.config.schema import FactoryArgs
 from sglang_omni.models.moss_tts.model_runner import MossTTSModelRunner
 from sglang_omni.models.moss_tts.sampling_kernels import sample_seeded_fused
 from sglang_omni.models.moss_tts_moe import engine_builder, model_runner
+from sglang_omni.models.moss_tts_moe import stages as stage_module
 from sglang_omni.models.moss_tts_moe.config import MossTTSMoEPipelineConfig
 from sglang_omni.models.moss_tts_moe.engine_builder import MossTTSMoEEngineBuilder
 from sglang_omni.models.moss_tts_moe.model_runner import (
@@ -724,3 +726,88 @@ def test_device_penalty_history_survives_pending_frames_and_row_reordering(runne
     requests[0].data.state.generation_kwargs["audio_repetition_penalty"] = 0.9
     runner.prepare(requests, prefill=False)
     assert torch.equal(buffers.history[:2], expected)
+
+
+@pytest.mark.parametrize("wait_ms,notice_ms", [(None, None), (15.0, 0.0), (20.0, 4.0)])
+@pytest.mark.parametrize("refill_count", [None, 3])
+def test_prefill_wait_configuration_reaches_the_scheduler(
+    monkeypatch: pytest.MonkeyPatch,
+    wait_ms: float | None,
+    notice_ms: float | None,
+    refill_count: int | None,
+) -> None:
+    options = FactoryArgs(
+        prefill_coalesce_wait_ms=wait_ms,
+        prefill_coalesce_notice_wait_ms=notice_ms,
+        refill_chunk_count=refill_count,
+    ).model_dump(exclude_none=True)
+    builder = MossTTSMoEEngineBuilder(**options)
+    scheduler_options = builder.extra_scheduler_kwargs()
+    assert scheduler_options["prefill_coalesce_wait_ms"] == (
+        32.0 if wait_ms is None else wait_ms
+    )
+    assert scheduler_options["prefill_coalesce_notice_wait_ms"] == (
+        12.0 if notice_ms is None else notice_ms
+    )
+    constructor = Mock()
+    monkeypatch.setattr(stage_module, "MossTTSMoEEngineBuilder", constructor)
+    stage_module.create_sglang_tts_engine_executor("model", **options)
+    assert constructor.call_args.kwargs["prefill_coalesce_wait_ms"] == wait_ms
+    assert constructor.call_args.kwargs["prefill_coalesce_notice_wait_ms"] == notice_ms
+    assert constructor.call_args.kwargs["refill_chunk_count"] == refill_count
+    request_builder, _ = builder.make_adapters(Mock())
+    assert request_builder.keywords["refill_chunk_count"] == refill_count
+    pipeline = MossTTSMoEPipelineConfig(model_path="model")
+    pipeline.stage_named("vocoder").factory.refill_chunk_count = refill_count
+    assert (
+        pipeline.stage_factory_kwargs("tts_engine")["refill_chunk_count"]
+        == refill_count
+    )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"prefill_coalesce_wait_ms": 0.0},
+        {"prefill_coalesce_wait_ms": -1.0},
+        {"prefill_coalesce_wait_ms": float("inf")},
+        {"prefill_coalesce_notice_wait_ms": -1.0},
+        {"prefill_coalesce_notice_wait_ms": float("nan")},
+        {"prefill_coalesce_notice_wait_ms": float("inf")},
+    ],
+)
+def test_invalid_prefill_waits_fail_before_infrastructure(
+    options: dict[str, float],
+) -> None:
+    with pytest.raises(ValueError, match="finite"):
+        MossTTSMoEEngineBuilder(**options)
+
+
+@pytest.mark.parametrize("refill_count", [0, -1, 1.5])
+def test_refill_count_requires_whole_positive_packets(
+    refill_count: int | float,
+) -> None:
+    with pytest.raises(ValueError, match="positive integer"):
+        MossTTSMoEEngineBuilder(refill_chunk_count=refill_count)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_decode_prologue_is_an_explicit_factory_option(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    from sglang_omni.models.moss_tts_moe import stages
+    from sglang_omni.models.moss_tts_moe.engine_builder import MossTTSMoEEngineBuilder
+
+    assert not MossTTSMoEEngineBuilder().enable_decode_attention_prologue
+    assert (
+        MossTTSMoEEngineBuilder(
+            enable_decode_attention_prologue=enabled
+        ).enable_decode_attention_prologue
+        is enabled
+    )
+    constructor = Mock()
+    monkeypatch.setattr(stages, "MossTTSMoEEngineBuilder", constructor)
+    stages.create_sglang_tts_engine_executor(
+        "model", enable_decode_attention_prologue=enabled
+    )
+    assert constructor.call_args.kwargs["enable_decode_attention_prologue"] is enabled

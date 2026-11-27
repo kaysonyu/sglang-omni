@@ -48,6 +48,7 @@ class LocalStreamState:
     initial_chunk_frames: int = 0
     threshold: int = 0
     remaining_prefix_frames: int = 0
+    generated_frames_decoded: int = 0
 
 
 class MossTTSLocalStreamingVocoderScheduler(
@@ -58,6 +59,7 @@ class MossTTSLocalStreamingVocoderScheduler(
     can_batch_stream_chunks = True
     stream_chunk_batch_distinct_requests = True
     pump_on_chunk_batch = False
+    refill_chunk_count: int | None = None
 
     def __init__(
         self,
@@ -70,6 +72,7 @@ class MossTTSLocalStreamingVocoderScheduler(
         attention_backend: str = AUTO_ATTENTION_BACKEND,
         initial_chunk_frames: int = 5,
         refill_chunk_frames: int | None = None,
+        refill_chunk_count: int | None = None,
         coalesce_floor_frames: int = 5,
         max_step_frames: int = 100,
         max_batch_size: int = 8,
@@ -131,6 +134,12 @@ class MossTTSLocalStreamingVocoderScheduler(
         self.stream_chunk_batch_max = self.stream_slots
         self.stream_chunk_frames = int(stream_chunk_frames)
         self.refill_chunk_frames = refill_chunk_frames
+        if refill_chunk_count is not None and (
+            not isinstance(refill_chunk_count, int) or refill_chunk_count < 1
+        ):
+            raise ValueError("refill_chunk_count must be a positive integer")
+        else:
+            self.refill_chunk_count = refill_chunk_count
         if (
             refill_chunk_frames is not None
             and not 0 < refill_chunk_frames <= stream_chunk_frames
@@ -493,6 +502,7 @@ class MossTTSLocalStreamingVocoderScheduler(
         out: dict[str, torch.Tensor] = {}
         for request_id, state in participants:
             consumed_frames = plan.slot_codes[state.slot].shape[1]
+            generated_frames = max(consumed_frames - state.remaining_prefix_frames, 0)
             del state.pending[:consumed_frames]
             waveform = self.trim_stream_prefix(
                 state, decoded[state.slot], consumed_frames
@@ -501,14 +511,36 @@ class MossTTSLocalStreamingVocoderScheduler(
                 continue
             else:
                 pass
+            self.update_stream_threshold(request_id, state, generated_frames)
+            out[request_id] = waveform
+        return out
+
+    def update_stream_threshold(
+        self, request_id: str, state: LocalStreamState, generated_frames: int
+    ) -> None:
+        """Accumulate initial playback headroom before switching to steady packets."""
+        if (
+            self.refill_chunk_count is not None
+            and self.refill_chunk_count > 1
+            and state.initial_chunk_frames
+        ):
+            state.generated_frames_decoded += generated_frames
+            refill_frames = self.refill_frames(state)
+            refill_end = (
+                state.initial_chunk_frames + self.refill_chunk_count * refill_frames
+            )
+            state.threshold = (
+                refill_frames
+                if state.generated_frames_decoded < refill_end
+                else self.stream_chunk_frames
+            )
+        else:
             state.threshold = (
                 self.refill_frames(state)
                 if state.initial_chunk_frames
                 and not self.stream_has_emitted(request_id)
                 else self.stream_chunk_frames
             )
-            out[request_id] = waveform
-        return out
 
     def trim_stream_prefix(
         self, state: LocalStreamState, waveform: torch.Tensor, decoded_frames: int

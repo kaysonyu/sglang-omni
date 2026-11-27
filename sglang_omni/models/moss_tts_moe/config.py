@@ -119,6 +119,7 @@ class MossTTSMoEPipelineConfig(PipelineConfig):
                 "gpu_codes_handoff": self.use_gpu_codes_handoff(),
                 "initial_chunk_frames": vocoder_factory.initial_chunk_frames,
                 "refill_chunk_frames": vocoder_factory.refill_chunk_frames,
+                "refill_chunk_count": vocoder_factory.refill_chunk_count,
                 "stream_chunk_frames": vocoder_factory.stream_chunk_frames,
             }
         else:

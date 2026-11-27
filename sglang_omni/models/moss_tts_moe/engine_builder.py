@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import math
 from functools import partial
 from pathlib import Path
 from typing import Protocol
@@ -16,6 +17,7 @@ from sglang.kernels.ops.memory.small_copy import try_small_copy
 from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.layers.attention.flashattention_backend import FlashAttentionBackend
+from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -27,6 +29,7 @@ from sglang.srt.server_args import ServerArgs
 
 from sglang_omni.model_runner.model_worker import ModelWorker
 from sglang_omni.models.moss_tts.engine_builder import MossTtsEngineBuilder
+from sglang_omni.models.moss_tts_moe.attention_prologue import MossTTSMoEAttention
 from sglang_omni.models.moss_tts_moe.decode_graph_inputs import PaddedTailCopyRegistry
 from sglang_omni.models.moss_tts_moe.gpu_codes_runner import (
     GpuCodesOutputBuilder,
@@ -126,18 +129,47 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
         gpu_codes_root: Path | None = None,
         initial_chunk_frames: int = 4,
         refill_chunk_frames: int | None = 10,
+        refill_chunk_count: int | None = None,
         stream_chunk_frames: int = 25,
         enable_async_decode: bool = True,
+        enable_decode_attention_prologue: bool = False,
+        prefill_coalesce_wait_ms: float | None = None,
+        prefill_coalesce_notice_wait_ms: float | None = None,
         tp_rank: int = 0,
         tp_size: int = 1,
         nccl_port: int | None = None,
         ep_size: int | None = None,
     ) -> None:
+        if prefill_coalesce_wait_ms is not None and (
+            not math.isfinite(prefill_coalesce_wait_ms) or prefill_coalesce_wait_ms <= 0
+        ):
+            raise ValueError("prefill_coalesce_wait_ms must be finite and positive")
+        else:
+            pass
+        if prefill_coalesce_notice_wait_ms is not None and (
+            not math.isfinite(prefill_coalesce_notice_wait_ms)
+            or prefill_coalesce_notice_wait_ms < 0
+        ):
+            raise ValueError(
+                "prefill_coalesce_notice_wait_ms must be finite and nonnegative"
+            )
+        else:
+            pass
+        if refill_chunk_count is not None and (
+            not isinstance(refill_chunk_count, int) or refill_chunk_count < 1
+        ):
+            raise ValueError("refill_chunk_count must be a positive integer")
+        else:
+            pass
         super().__init__(total_gpu_memory_fraction=total_gpu_memory_fraction)
         self.gpu_codes_root = gpu_codes_root
         self.enable_async_decode = enable_async_decode
+        self.enable_decode_attention_prologue = enable_decode_attention_prologue
+        self.prefill_coalesce_wait_ms = prefill_coalesce_wait_ms
+        self.prefill_coalesce_notice_wait_ms = prefill_coalesce_notice_wait_ms
         self.initial_chunk_frames = initial_chunk_frames
         self.refill_chunk_frames = refill_chunk_frames
+        self.refill_chunk_count = refill_chunk_count
         self.stream_chunk_frames = stream_chunk_frames
         self.tp_rank = tp_rank
         self.tp_size = tp_size
@@ -281,6 +313,24 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
             pass
         if engine_config.cuda_graph_config.decode.backend != "disabled":
             if (
+                self.enable_decode_attention_prologue
+                and self.tp_size == 1
+                and model.device.type == "cuda"
+                and model.dtype == torch.bfloat16
+                and torch.cuda.get_device_capability(model.device) == (12, 0)
+                and isinstance(attention, FlashInferAttnBackend)
+            ):
+                for layer in model.transformer.layers:
+                    if not layer.mlp_only:
+                        layer.self_attn = MossTTSMoEAttention.from_attention(
+                            layer.self_attn
+                        )
+                    else:
+                        pass
+                logger.info("MOSS-TTS MoE exact decode attention prologue enabled")
+            else:
+                pass
+            if (
                 model.device.type == "cuda"
                 and model.dtype == torch.bfloat16
                 and torch.cuda.get_device_capability(model.device)[0] == 9
@@ -351,6 +401,7 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
                 model=model,
                 initial_chunk_frames=self.initial_chunk_frames,
                 refill_chunk_frames=self.refill_chunk_frames,
+                refill_chunk_count=self.refill_chunk_count,
                 stream_chunk_frames=self.stream_chunk_frames,
             ),
             apply_prism_result,
@@ -361,9 +412,17 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
             "enable_async_decode": self.enable_async_decode,
             "async_decode_resolve_before_prefill": True,
             "prefill_coalesce_requests": 8,
-            "prefill_coalesce_wait_ms": 32.0,
+            "prefill_coalesce_wait_ms": (
+                32.0
+                if self.prefill_coalesce_wait_ms is None
+                else self.prefill_coalesce_wait_ms
+            ),
             "prefill_coalesce_notice_anchor": True,
-            "prefill_coalesce_notice_wait_ms": 12.0,
+            "prefill_coalesce_notice_wait_ms": (
+                12.0
+                if self.prefill_coalesce_notice_wait_ms is None
+                else self.prefill_coalesce_notice_wait_ms
+            ),
             "synchronize_prefill_coalescing": self.tp_size > 1,
             "stream_output_builder": MoEStreamOutputBuilder(),
         }

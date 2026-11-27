@@ -288,6 +288,7 @@ class GpuCodesVocoder(MossTTSLocalStreamingVocoderScheduler):
         output: dict[str, torch.Tensor] = {}
         for row, (request_id, state) in enumerate(participants):
             count = len(plan.slot_frames[state.slot])
+            generated_frames = max(count - state.remaining_prefix_frames, 0)
             del state.pending[:count]
             waveform = audio[row, :, : int(lengths[row])]
             if state.remaining_prefix_frames:
@@ -298,12 +299,7 @@ class GpuCodesVocoder(MossTTSLocalStreamingVocoderScheduler):
                 continue
             else:
                 pass
-            state.threshold = (
-                self.refill_frames(state)
-                if state.initial_chunk_frames
-                and not self.stream_has_emitted(request_id)
-                else self.stream_chunk_frames
-            )
+            self.update_stream_threshold(request_id, state, generated_frames)
             output[request_id] = waveform
         return output
 

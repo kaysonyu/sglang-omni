@@ -72,6 +72,15 @@ def moe_stream_batch_frames(
         return initial_frames
     elif published_frames == initial_frames:
         return int(stream_metadata.get("refill_chunk_frames", 10))
+    elif "refill_chunk_count" in stream_metadata:
+        refill_frames = int(stream_metadata.get("refill_chunk_frames", 10))
+        refill_count = int(stream_metadata["refill_chunk_count"])
+        return (
+            refill_frames
+            if refill_count > 1
+            and published_frames < initial_frames + refill_count * refill_frames
+            else steady_frames
+        )
     else:
         return steady_frames
 
@@ -327,6 +336,7 @@ def build_prism_request(
     model: MossTTSMoESGLangModel,
     initial_chunk_frames: int = 4,
     refill_chunk_frames: int | None = 10,
+    refill_chunk_count: int | None = None,
     stream_chunk_frames: int = 25,
 ) -> MoERequestData:
     state = MossTTSLocalState.from_dict(payload.data)
@@ -358,6 +368,10 @@ def build_prism_request(
             INITIAL_CODEC_CHUNK_FRAMES_PARAM, initial_chunk_frames
         )
         stream_metadata["stream_chunk_frames"] = stream_chunk_frames
+        if refill_chunk_count is not None:
+            stream_metadata["refill_chunk_count"] = refill_chunk_count
+        else:
+            pass
         if refill_chunk_frames is not None:
             stream_metadata["refill_chunk_frames"] = refill_chunk_frames
         else:

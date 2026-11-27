@@ -219,11 +219,20 @@ def test_handoff_setup_warms_all_packing_buckets(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "initial,prefix_frames,refill_frames",
-    [(1, 0, None), (4, 7, None), (5, 0, None), (9, 7, None), (2, 0, 3), (2, 7, 3)],
+    "initial,prefix_frames,refill_frames,refill_count",
+    [
+        (1, 0, None, None),
+        (4, 7, None, None),
+        (5, 0, None, None),
+        (9, 7, None, None),
+        (2, 0, 3, None),
+        (2, 7, 3, None),
+        (2, 0, 3, 3),
+        (2, 7, 3, 3),
+    ],
 )
 def test_publication_preserves_chunk_thresholds_and_prefix(
-    initial, prefix_frames, refill_frames
+    initial, prefix_frames, refill_frames, refill_count
 ):
     producer = S(channels=24, control=np.zeros((3, 8), dtype=np.int64))
     producer.publish = MethodType(CodesProducer.publish, producer)
@@ -235,6 +244,10 @@ def test_publication_preserves_chunk_thresholds_and_prefix(
     }
     if refill_frames is not None:
         metadata["refill_chunk_frames"] = refill_frames
+    if refill_count is not None:
+        metadata["refill_chunk_count"] = refill_count
+    else:
+        pass
     prefix = (
         torch.arange(prefix_frames * 24).reshape(prefix_frames, 24)
         if prefix_frames
@@ -252,6 +265,7 @@ def test_publication_preserves_chunk_thresholds_and_prefix(
     states[1].gpu_codes_lease = BufferLease(0, 7, "test")
     builders = [MoEStreamOutputBuilder(), GpuCodesOutputBuilder(producer)]
     published = 0
+    publication_frames = []
     controls = []
     for step in range(19):
         for state in states:
@@ -262,7 +276,12 @@ def test_publication_preserves_chunk_thresholds_and_prefix(
         )
         if old:
             published = step + 1
+            publication_frames.append(published)
         assert int(producer.control[0, 1]) == published
+    if refill_count == 3:
+        assert publication_frames == [2, 5, 8, 11]
+    else:
+        pass
     builders[1].flush("test", states[1])
     assert int(producer.control[0, 1]) == 19
     assert len(controls) == 1
