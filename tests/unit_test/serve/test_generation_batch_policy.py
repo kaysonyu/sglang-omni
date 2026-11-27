@@ -77,6 +77,26 @@ def test_build_generation_batch_overrides_allow_explicit_caps() -> None:
     }
 
 
+@pytest.mark.parametrize("max_batch", [1, 16, 64, 128])
+def test_disabled_decode_padding_captures_every_batch(max_batch: int) -> None:
+    overrides = build_generation_batch_overrides(
+        max_running_requests=max_batch,
+        server_args_overrides={"disable_cuda_graph_padding": True},
+    )
+    assert overrides["cuda_graph_bs"] == list(range(1, max_batch + 1))
+
+
+def test_disabled_decode_padding_keeps_explicit_capture_sizes() -> None:
+    overrides = build_generation_batch_overrides(
+        max_running_requests=16,
+        server_args_overrides={
+            "disable_cuda_graph_padding": True,
+            "cuda_graph_bs": [1, 8, 16],
+        },
+    )
+    assert overrides["cuda_graph_bs"] == [1, 8, 16]
+
+
 def test_build_generation_batch_overrides_reject_non_positive_values() -> None:
     with pytest.raises(ValueError, match="max_running_requests"):
         build_generation_batch_overrides(max_running_requests=0)

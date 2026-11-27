@@ -285,7 +285,10 @@ def build_generation_batch_overrides(
         "torch_compile_max_bs": torch_compile_max_bs,
     }
     if cuda_graph_bs is _MISSING:
-        overrides["cuda_graph_bs"] = build_default_cuda_graph_bs(cuda_graph_max_bs)
+        if overrides.get("disable_cuda_graph_padding"):
+            overrides["cuda_graph_bs"] = list(range(1, cuda_graph_max_bs + 1))
+        else:
+            overrides["cuda_graph_bs"] = build_default_cuda_graph_bs(cuda_graph_max_bs)
     else:
         overrides["cuda_graph_bs"] = cuda_graph_bs
 

@@ -117,6 +117,8 @@ def parallel_rank_check(
     nccl_port: int,
     checkpoint_path: str,
     output_directory: str,
+    batch_size: int = 4,
+    exercise_batch_sizes: bool = False,
 ) -> None:
     torch.set_num_threads(4)
     torch.cuda.set_device(rank)
@@ -131,9 +133,10 @@ def parallel_rank_check(
         gpu_id=rank,
         server_args_overrides={
             "context_length": 4096,
-            "max_total_tokens": 8192,
-            "max_running_requests": 4,
-            "cuda_graph_max_bs": 4,
+            "max_total_tokens": max(8192, batch_size * 256),
+            "max_running_requests": batch_size,
+            "cuda_graph_max_bs": batch_size,
+            "disable_cuda_graph_padding": exercise_batch_sizes,
             "mem_fraction_static": 0.5,
             "attention_backend": (
                 "flashinfer"
@@ -190,6 +193,7 @@ def parallel_rank_check(
         ].clone()
         stop = result.logits_output.next_token_logits.clone()
         assert stop.dtype == torch.float32 and codes.shape[1] == 24
+        matches_eager = True
         if result.can_run_cuda_graph:
             after = model.decode_inputs.history.clone()
             graph = worker.model_runner.decode_cuda_graph_runner
@@ -197,13 +201,15 @@ def parallel_rank_check(
                 worker.model_runner.decode_cuda_graph_runner = None
                 model.decode_inputs.history.copy_(history)
                 eager = original_forward(forward_batch, batch=batch)
-                assert torch.equal(
+                matches_eager = torch.equal(
                     codes,
                     eager.logits_output.customized_info["audio_codes"][
                         : forward_batch.batch_size
                     ],
                 )
-                assert torch.equal(stop, eager.logits_output.next_token_logits)
+                matches_eager = matches_eager and torch.equal(
+                    stop, eager.logits_output.next_token_logits
+                )
             finally:
                 worker.model_runner.decode_cuda_graph_runner = graph
                 model.decode_inputs.history.copy_(after)
@@ -211,6 +217,7 @@ def parallel_rank_check(
             {
                 "batch": forward_batch.batch_size,
                 "graph": bool(result.can_run_cuda_graph),
+                "matches_eager": matches_eager,
                 "codes": hashlib.sha256(
                     codes.cpu().contiguous().view(torch.uint8).numpy().tobytes()
                 ).hexdigest(),
@@ -220,6 +227,12 @@ def parallel_rank_check(
                 "lengths": str(forward_batch.seq_lens.cpu().tolist()),
             }
         )
+        if exercise_batch_sizes:
+            # note (Zhang Yiyang): Compare real logits, then force continuation so request budgets exercise every batch size.
+            result.logits_output.next_token_logits[:, 0] = 0
+            result.logits_output.next_token_logits[:, 1] = -100
+        else:
+            pass
         return result
 
     worker.forward_batch_generation = forward
@@ -233,7 +246,10 @@ def parallel_rank_check(
             failures.append(error)
 
     thread = threading.Thread(target=run_scheduler, daemon=True)
-    thread.start()
+    if not exercise_batch_sizes or rank != 0:
+        thread.start()
+    else:
+        pass
     try:
         if rank == 0:
             with moss_transformers_processor_compat():
@@ -246,14 +262,19 @@ def parallel_rank_check(
                         checkpoint_path, trust_remote_code=True
                     ),
                 )
-            for index in range(4):
+            for index in range(batch_size):
                 payload = preprocess_prism_payload(
                     StagePayload(
                         request_id=str(index),
                         data={},
                         request=OmniRequest(
                             inputs="Hello, this is a parallel speech test.",
-                            params={"max_new_tokens": 8, "seed": 42 + index},
+                            params={
+                                "max_new_tokens": (
+                                    index + 2 if exercise_batch_sizes else 8
+                                ),
+                                "seed": 42 + index,
+                            },
                         ),
                     ),
                     processor=processor,
@@ -264,7 +285,11 @@ def parallel_rank_check(
                         request_id=str(index), type="new_request", data=payload
                     )
                 )
-            pending = {str(index) for index in range(4)}
+            if exercise_batch_sizes:
+                thread.start()
+            else:
+                pass
+            pending = {str(index) for index in range(batch_size)}
             while pending:
                 try:
                     message = scheduler.outbox.get(timeout=120)
@@ -284,6 +309,13 @@ def parallel_rank_check(
         distributed.all_gather_object(gathered, records, group=get_tp_group().cpu_group)
         assert all(value == records for value in gathered)
         Path(output_directory, f"rank{rank}.json").write_text(json.dumps(records))
+        assert all(record["matches_eager"] for record in records)
+        if exercise_batch_sizes:
+            assert {record["batch"] for record in records if record["graph"]} == set(
+                range(1, batch_size + 1)
+            )
+        else:
+            pass
     finally:
         scheduler.stop()
         distributed.destroy_process_group()
@@ -310,6 +342,37 @@ def test_real_parallel_checkpoint_and_multistep_graph(
             port,
             checkpoint,
             str(tmp_path),
+        ),
+        nprocs=tensor_parallel_size,
+        join=True,
+    )
+
+
+@pytest.mark.accelerator
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
+    reason="SM120 FlashInfer decode graphs",
+)
+@pytest.mark.parametrize("tensor_parallel_size", [1, 2])
+def test_real_decode_graph_without_padding_matches_every_eager_batch(
+    tmp_path: Path, tensor_parallel_size: int
+) -> None:
+    checkpoint = os.environ.get("MOSS_TTS_MOE_TEST_MODEL")
+    if not checkpoint or torch.cuda.device_count() < tensor_parallel_size:
+        pytest.skip("A local checkpoint and enough idle visible GPUs are required")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    torch.multiprocessing.spawn(
+        parallel_rank_check,
+        args=(
+            tensor_parallel_size,
+            1,
+            port,
+            checkpoint,
+            str(tmp_path),
+            32,
+            True,
         ),
         nprocs=tensor_parallel_size,
         join=True,
