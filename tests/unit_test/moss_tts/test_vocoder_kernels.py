@@ -541,3 +541,115 @@ def test_direct_slot_attention_with_partial_rows(heads, context, frames):
     commit_current_slot_keys(ck, cv, cp, offsets, k, v, qp, slots, valid, lengths)
     for actual, expected in zip((ck, cv, cp, offsets), state):
         assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "flash_version,context,available,expected",
+    [
+        (3, 125, True, False),
+        (4, 125, True, True),
+        (4, 250, True, True),
+        (4, 400, True, True),
+        (4, 17, True, False),
+        (4, 125, False, False),
+    ],
+)
+def test_streaming_flash_dispatch_keeps_validated_device_and_context(
+    monkeypatch: pytest.MonkeyPatch,
+    flash_version: int,
+    context: int,
+    available: bool,
+    expected: bool,
+) -> None:
+    """Streaming FA4 must preserve fallback on other architectures and contexts."""
+    model = attention_impl.MossAudioTokenizerAttention(
+        in_proj=torch.nn.Linear(128, 384, bias=False),
+        out_proj=torch.nn.Linear(128, 128, bias=False),
+        embed_dim=128,
+        num_heads=2,
+        causal=True,
+        context=context,
+        rope=None,
+    )
+    monkeypatch.setattr(
+        attention_impl, "packed_flash_version", lambda device: flash_version
+    )
+    monkeypatch.setattr(
+        attention_impl, "is_flash_attention_v4_available", lambda: available
+    )
+    assert (model.streaming_flash_attn is not None) is expected
+    if expected:
+        assert (
+            model.streaming_flash_attn.keywords["score_mod"]
+            is kernels.streaming_left_padding_score
+        )
+        assert model.streaming_flash_attn.keywords["window_size"] == (context - 1, 0)
+    else:
+        pass
+
+
+@pytest.mark.accelerator
+@requires_cuda
+@pytest.mark.parametrize("context", [125, 250, 400])
+@pytest.mark.parametrize("frames", [2, 10, 25])
+@torch.no_grad()
+def test_sm120_streaming_flash_replays_changing_left_padding(
+    context: int, frames: int
+) -> None:
+    """Dynamic cache offsets must mask unused history identically during replay."""
+    if torch.cuda.get_device_capability()[0] != 12:
+        pytest.skip("SM120 streaming FA4 required")
+    else:
+        pass
+    torch.manual_seed(217)
+    model = attention_impl.MossAudioTokenizerAttention(
+        in_proj=torch.nn.Linear(
+            128, 384, bias=False, dtype=torch.bfloat16, device="cuda"
+        ),
+        out_proj=torch.nn.Linear(
+            128, 128, bias=False, dtype=torch.bfloat16, device="cuda"
+        ),
+        embed_dim=128,
+        num_heads=2,
+        causal=True,
+        context=context,
+        rope=None,
+    ).eval()
+    query = torch.randn(2, 2, frames, 64, dtype=torch.bfloat16, device="cuda")
+    keys = torch.randn(2, 2, context + frames, 64, dtype=torch.bfloat16, device="cuda")
+    values = torch.randn_like(keys)
+    query_positions = torch.arange(frames, device="cuda").expand(2, -1).clone()
+    key_positions = (
+        torch.arange(context + frames, device="cuda").expand(2, -1).clone() - context
+    )
+    flash_function = model.streaming_flash_attn
+    assert flash_function is not None
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(2):
+            model.streaming_attention(
+                query, keys, values, query_positions, key_positions
+            )
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = model.streaming_attention(
+            query, keys, values, query_positions, key_positions
+        )
+    for offset in (0, 17, context + 13):
+        query_positions.copy_(torch.arange(frames, device="cuda")[None, :] + offset)
+        key_positions.copy_(
+            torch.arange(context + frames, device="cuda")[None, :] + offset - context
+        )
+        eager = model.streaming_attention(
+            query, keys, values, query_positions, key_positions
+        )
+        graph.replay()
+        assert torch.equal(captured, eager)
+        model.streaming_flash_attn = None
+        reference = model.streaming_attention(
+            query, keys, values, query_positions, key_positions
+        )
+        model.streaming_flash_attn = flash_function
+        torch.testing.assert_close(eager, reference, rtol=0.02, atol=0.02)

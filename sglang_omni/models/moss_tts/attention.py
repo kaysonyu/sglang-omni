@@ -36,6 +36,7 @@ from sglang_omni.models.moss_tts.vocoder_kernels import (
     commit_streaming_kv_,
     gather_streaming_kv,
     prepare_streaming_attention,
+    streaming_left_padding_score,
 )
 
 # note (Zhang Yiyang): Bound SDPA fallback memory with query chunks.
@@ -47,6 +48,8 @@ _PACKED_FLASH_DIRECT_MIN_SM = 90
 PACKED_FLASH_ATTENTION_BACKEND = "packed_flash_attention"
 SDPA_ATTENTION_BACKEND = "sdpa"
 AUTO_ATTENTION_BACKEND = "auto"
+# note (Zhang Yiyang): These three codec context lengths are validated for SM120 streaming replay.
+SM120_STREAMING_CONTEXT_FRAMES = frozenset((125, 250, 400))
 _SUPPORTED_ATTENTION_BACKENDS: frozenset[str] = frozenset(
     {
         AUTO_ATTENTION_BACKEND,
@@ -1026,6 +1029,24 @@ class MossAudioTokenizerAttention(MossAudioTokenizerStreamingModule):
             num_splits=1,
         )
 
+    @cached_property
+    def streaming_flash_attn(self) -> partial[torch.Tensor] | None:
+        if (
+            self.context in SM120_STREAMING_CONTEXT_FRAMES
+            and self.head_dim == 64
+            and self.attention_backend != SDPA_ATTENTION_BACKEND
+            and packed_flash_version(self.in_proj.weight.device) == 4
+            and is_flash_attention_v4_available()
+        ):
+            return partial(
+                self.flash_attn_varlen,
+                causal=True,
+                window_size=(self.context - 1, 0),
+                score_mod=streaming_left_padding_score,
+            )
+        else:
+            return None
+
     def init_streaming_state(self, batch_size: int) -> AttentionStreamingState:
         device = self.in_proj.weight.device
         return AttentionStreamingState(
@@ -1866,6 +1887,26 @@ class MossAudioTokenizerAttention(MossAudioTokenizerStreamingModule):
                 window_size=(self.context - 1, 0),
                 num_splits=1,
                 scheduler_metadata=scheduler_metadata,
+            )
+            return output.reshape(q.shape[0], q.shape[2], self.embed_dim)
+        else:
+            pass
+        if (
+            q.device.type == "cuda"
+            and q.dtype == torch.bfloat16
+            and self.context is not None
+            and all_k.shape[2] == self.context + q.shape[2]
+            and self.streaming_flash_attn is not None
+        ):
+            output = self.streaming_flash_attn(
+                q.transpose(1, 2),
+                all_k.transpose(1, 2),
+                all_v.transpose(1, 2),
+                None,
+                None,
+                q.shape[2],
+                all_k.shape[2],
+                aux_tensors=[query_positions],
             )
             return output.reshape(q.shape[0], q.shape[2], self.embed_dim)
         else:

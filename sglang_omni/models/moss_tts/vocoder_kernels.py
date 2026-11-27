@@ -6,6 +6,12 @@ from __future__ import annotations
 import torch
 
 try:
+    import cutlass.cute as cute
+    from sglang.kernels.ops.attention.flash_attn.cute.seqlen_info import SeqlenInfoQK
+except ImportError:
+    cute = None
+
+try:
     import triton
     import triton.language as tl
 except ImportError:  # pragma: no cover - depends on runtime image
@@ -19,6 +25,27 @@ _STREAMING_KV_BLOCK_SIZE = 512
 STREAMING_ATTENTION_BLOCK_SIZE = 256
 # note (Zhang Yiyang): H200 sweeps favor wider copies above 512K history elements.
 STREAMING_WIDE_COPY_MIN_ELEMENTS = 1 << 19
+
+
+if cute is not None:
+
+    @cute.jit
+    def streaming_left_padding_score(
+        scores: cute.TensorSSA,
+        batch_idx: cute.TensorSSA,
+        head_idx: cute.TensorSSA,
+        q_idx: cute.TensorSSA,
+        kv_idx: cute.TensorSSA,
+        seqlen_info: SeqlenInfoQK,
+        aux_tensors: tuple[cute.Tensor],
+    ) -> cute.TensorSSA:
+        # note (Zhang Yiyang): Mask unused history without repacking the KV cache.
+        offset = aux_tensors[0][batch_idx[0], 0]
+        left_padding = seqlen_info.seqlen_k - seqlen_info.seqlen_q - offset
+        return cute.where(kv_idx >= left_padding, scores, -float("inf"))
+
+else:
+    streaming_left_padding_score = None
 
 
 if triton is not None and hasattr(tl, "inline_asm_elementwise"):
