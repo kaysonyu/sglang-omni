@@ -40,6 +40,7 @@ from sglang_omni.scheduling.message import IncomingMessage
     "variant, tensor_parallel_size, expert_parallel_size, handoff",
     [
         ("split", 1, 1, False),
+        ("pro6000_split", 1, 1, False),
         ("tp2", 2, 1, True),
         ("ep2", 2, 2, True),
         ("tp4", 4, 1, True),
@@ -134,7 +135,11 @@ def parallel_rank_check(
             "max_running_requests": 4,
             "cuda_graph_max_bs": 4,
             "mem_fraction_static": 0.5,
-            "attention_backend": "fa3",
+            "attention_backend": (
+                "flashinfer"
+                if torch.cuda.get_device_capability(rank)[0] == 12
+                else "fa3"
+            ),
         },
     )
     worker = scheduler.model_runner.tp_worker
