@@ -426,6 +426,20 @@ class Coordinator(SessionGraphRunner):
             timeout_s=timeout_s,
         )
 
+    async def update_weights_from_tensor(
+        self,
+        payload: dict[str, object],
+        *,
+        stages: Sequence[str] | None = None,
+        timeout_s: float = 300.0,
+    ) -> AdminResponse:
+        return await self.admin(
+            "update_weights_from_tensor",
+            payload,
+            stages=stages,
+            timeout_s=timeout_s,
+        )
+
     async def init_weights_update_group(
         self,
         payload: dict[str, object],

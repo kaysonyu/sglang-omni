@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from collections.abc import Mapping
 from contextlib import aclosing
@@ -321,6 +322,7 @@ class Client:
                 id=f"audio-{request_id}",
                 data=audio_b64,
                 transcript=full_text if full_text else None,
+                sample_rate=sample_rate or DEFAULT_SAMPLE_RATE,
             )
         else:
             pass
@@ -630,6 +632,19 @@ class Client:
             timeout_s=timeout_s,
         )
 
+    async def update_weights_from_tensor(
+        self,
+        payload: dict[str, object],
+        *,
+        stages: list[str] | None = None,
+        timeout_s: float = 300.0,
+    ) -> AdminResponse:
+        return await self.coordinator.update_weights_from_tensor(
+            payload,
+            stages=stages,
+            timeout_s=timeout_s,
+        )
+
     async def init_weights_update_group(
         self,
         payload: dict[str, object],
@@ -840,7 +855,11 @@ class Client:
                 pass
             omni_rollout = result.get("omni_rollout")
             if omni_rollout is not None:
-                chunk.omni_rollout = omni_rollout
+                chunk.omni_rollout = (
+                    json.loads(omni_rollout)
+                    if isinstance(omni_rollout, (bytes, bytearray))
+                    else omni_rollout
+                )
             else:
                 pass
             weight_version = result.get("weight_version")
@@ -953,7 +972,11 @@ class Client:
                 pass
             omni_rollout = data.get("omni_rollout")
             if omni_rollout is not None:
-                chunk.omni_rollout = omni_rollout
+                chunk.omni_rollout = (
+                    json.loads(omni_rollout)
+                    if isinstance(omni_rollout, (bytes, bytearray))
+                    else omni_rollout
+                )
             else:
                 pass
             weight_version = data.get("weight_version")

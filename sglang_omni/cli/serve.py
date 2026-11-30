@@ -564,6 +564,22 @@ def serve(
         Literal["debug", "info", "warning", "error", "critical"],
         typer.Option(help="Log level (default: info)."),
     ] = "info",
+    log_level_http: Annotated[
+        str | None,
+        typer.Option(
+            "--log-level-http",
+            "--log_level_http",
+            help="HTTP server log level (optional compatibility flag).",
+        ),
+    ] = None,
+    enable_memory_saver: Annotated[
+        str | None,
+        typer.Option(
+            "--enable-memory-saver",
+            "--enable_memory_saver",
+            help="Enable memory saver for colocated RL (true/false).",
+        ),
+    ] = None,
     enable_realtime: Annotated[
         bool,
         typer.Option(

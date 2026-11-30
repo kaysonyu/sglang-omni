@@ -112,6 +112,7 @@ from sglang_omni.serve.protocol import (
     SpeechStreamOutcome,
     UpdateWeightFromDiskRequest,
     UpdateWeightsFromDistributedRequest,
+    UpdateWeightsFromTensorRequest,
     UsageResponse,
     VoiceListResponse,
     WeightsCheckerRequest,
@@ -860,19 +861,15 @@ def register_admin(app: FastAPI, admin_api_key: str | None = None) -> None:
 
     @app.post("/update_weights_from_tensor", dependencies=[Depends(_auth)])
     async def update_weights_from_tensor(
-        request: Request,
+        req: UpdateWeightsFromTensorRequest,
     ) -> JSONResponse:
-        return JSONResponse(
-            status_code=501,
-            content={
-                "error": {
-                    "message": (
-                        "update_weights_from_tensor is not yet implemented. "
-                        "Use update_weights_from_disk for the disk-based weight update path."
-                    ),
-                    "code": "not_implemented",
-                }
-            },
+        client: Client = app.state.client
+        return admin_response(
+            await client.update_weights_from_tensor(
+                request_payload(req),
+                stages=req.stages,
+                timeout_s=timeout_or_default(req.timeout_s, 300.0),
+            )
         )
 
     @app.post("/init_weights_update_group", dependencies=[Depends(_auth)])
@@ -1661,6 +1658,7 @@ def rollout_sampling_to_client(params: RolloutSamplingParams) -> SamplingParams:
         ("stop_token_ids", params.stop_token_ids),
         ("seed", params.seed),
         ("max_new_tokens", params.max_new_tokens),
+        ("stop_sampling", params.stop_sampling),
     ):
         if value is not None:
             kwargs[key] = value
@@ -1703,6 +1701,7 @@ def build_rollout_generate_request(req: RolloutGenerateRequest) -> GenerateReque
         "return_omni_rollout": req.return_omni_rollout,
         "return_routed_experts": req.return_routed_experts,
         "return_indexer_topk": req.return_indexer_topk,
+        "return_audio": req.return_audio,
     }
     metadata = dict(req.metadata) if req.metadata else {}
 
@@ -1783,8 +1782,12 @@ def build_generate_response(
     else:
         pass
     audio: GenerateAudio | None = None
-    if result.audio is not None:
-        audio = GenerateAudio(data=result.audio.data, format=audio_format)
+    if req.return_audio and result.audio is not None:
+        audio = GenerateAudio(
+            data=result.audio.data,
+            format=audio_format,
+            sample_rate=result.audio.sample_rate,
+        )
     else:
         pass
 

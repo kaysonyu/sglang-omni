@@ -478,6 +478,7 @@ class ModelWorker:
             "weight_version": get_serving().weight_version,
             "tp_rank": self.tp_rank,
             "tp_size": get_parallel().tp_size,
+            "ep_size": get_parallel().ep_size,
             "model_arch_override": self.model_arch_override,
             "supports_weight_update": True,
             "supports_weight_checker": True,
@@ -517,15 +518,40 @@ class ModelWorker:
     def update_weights_from_tensor(
         self, payload: dict[str, object]
     ) -> tuple[bool, str]:
-        if payload.get("serialized_named_tensors") is not None:
+        import torch
+        from sglang.srt.runtime_context import get_parallel
+        from sglang.srt.utils import MultiprocessingSerializer
+        from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
+
+        serialized = payload.get("serialized_named_tensors")
+        if (
+            not isinstance(serialized, list)
+            or len(serialized) != get_parallel().tp_size
+        ):
             return (
                 False,
-                "update_weights_from_tensor requires a tensor data plane; "
-                "Omni admin control plane only carries metadata",
+                f"serialized_named_tensors must contain one payload per TP rank "
+                f"(got {len(serialized) if isinstance(serialized, list) else type(serialized).__name__}, "
+                f"expected {get_parallel().tp_size})",
             )
-        else:
-            pass
-        return self.call_optional_weight_method("update_weights_from_tensor", payload)
+        if any(not isinstance(value, str) or not value for value in serialized):
+            return False, "serialized_named_tensors must contain non-empty strings"
+        monkey_patch_torch_reductions()
+        tensors = MultiprocessingSerializer.deserialize(serialized[self.tp_rank])
+        try:
+            success, message = self.model_runner.update_weights_from_tensor(
+                named_tensors=tensors, load_format=payload.get("load_format")
+            )
+        finally:
+            # Producer may free its IPC bucket as soon as this call returns.
+            torch.get_device_module(self.model_runner.device).synchronize()
+        if success and payload.get("weight_version") is not None:
+            override_server_args(
+                self.server_args,
+                "sglang-omni-weight-update-tensor",
+                weight_version=payload["weight_version"],
+            )
+        return bool(success), str(message)
 
     def init_weights_update_group(
         self, payload: Mapping[str, object]
