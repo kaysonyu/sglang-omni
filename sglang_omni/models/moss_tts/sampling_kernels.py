@@ -359,6 +359,10 @@ def fused_seeded_sample_kernel(
     seam=(),
     EPS: tl.constexpr = 0.0,
     UPDATE_HISTORY: tl.constexpr = False,
+    logprobs_ptr=None,
+    LOGPROB_ROW_STRIDE: tl.constexpr = 0,
+    LOGPROB_CHANNEL_STRIDE: tl.constexpr = 0,
+    FULL_VOCAB: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     channel = tl.program_id(1) if CHANNELS > 1 else 0
@@ -393,19 +397,6 @@ def fused_seeded_sample_kernel(
     safe_temp = tl.where(do_sample, temp, 1.0)
     scores = logits / safe_temp
 
-    # Note (Jiaxin Deng): key packs orderable score bits above a complemented
-    # index so equal scores keep input order, matching cub's stable radix sort
-    # (torch.sort) bit-for-bit at nucleus tie boundaries. -0.0 canonicalizes to
-    # +0.0 first: the zeros compare equal numerically, so bit-distinct keys
-    # would break that input-order tie rule.
-    key_scores = tl.where(scores == 0.0, 0.0, scores)
-    bits = key_scores.to(tl.int32, bitcast=True)
-    orderable = (bits ^ ((bits >> 31) | -2147483648)).to(tl.uint32).to(tl.int64)
-    biased = orderable - tl.full((), 2147483648, tl.int64)
-    idx64 = idx.to(tl.int64)
-    inv_idx = tl.full((), 4294967295, tl.int64) - idx64
-    key = (biased << 32) + inv_idx
-    key = tl.where(valid, key, tl.full(key.shape, -9223372036854775807, tl.int64))
     seed = tl.load(seeds_ptr + row).to(tl.uint64)
     position = tl.load(positions_ptr + row).to(tl.uint32)
     position += channel
@@ -413,26 +404,103 @@ def fused_seeded_sample_kernel(
         position += position_offset
     else:
         pass
-    if USE_PARTIAL and BLOCK > PARTIAL_BLOCK:
-        if (top_k > 0) & (top_k < PARTIAL_BLOCK):
-            partial_keys = tl.topk(key, PARTIAL_BLOCK)
-            partial_orderable = (partial_keys >> 32) + tl.full((), 2147483648, tl.int64)
-            partial_bits = partial_orderable.to(tl.int32)
-            partial_bits ^= ((~partial_bits) >> 31) | -2147483648
-            partial_scores = partial_bits.to(tl.float32, bitcast=True)
-            partial_lanes = tl.arange(0, PARTIAL_BLOCK)
-            kth = tl.sum(
-                tl.where(partial_lanes.to(tl.int64) == top_k - 1, partial_scores, 0.0),
-                axis=0,
-            )
-            no_nan = tl.sum(((scores != scores) & valid).to(tl.int32), axis=0) == 0
-            finite_max = tl.max(scores, axis=0) < float("inf")
-            # note (Zhang Yiyang): Every tie at the cutoff must fit in the selected prefix.
-            fits = (tl.min(partial_scores, axis=0) < kth) & no_nan & finite_max
-            if fits:
-                sampled, z = draw_sorted_sample(
-                    partial_keys, top_k, top_p, seed, position, VOCAB, PARTIAL_BLOCK
+    if FULL_VOCAB:
+        # Neutral RL sampling (top_p=1, top_k=-1) needs no vocabulary sorting.
+        exact_scores = tl.div_rn(logits, safe_temp)
+        row_max = tl.max(tl.where(valid, exact_scores, -float("inf")), axis=0)
+        finite_max = row_max > -float("inf")
+        shifted = tl.where(
+            valid,
+            exact_scores - tl.where(finite_max, row_max, 0.0),
+            -float("inf"),
+        )
+        z = tl.sum(tl.where(valid, tl.exp(shifted), 0.0), axis=0)
+        hash_value: tl.uint32 = 0
+        hash_value = murmur3_mix(hash_value, (seed & 0xFFFFFFFF).to(tl.uint32))
+        hash_value = murmur3_mix(
+            hash_value, ((seed >> 32) & 0xFFFFFFFF).to(tl.uint32)
+        )
+        hash_value = murmur3_mix(hash_value, position)
+        hash_value = murmur3_mix(hash_value, idx.to(tl.uint32))
+        hash_value ^= 16
+        hash_value = fmix32(hash_value)
+        uniform = hash_value.to(tl.float64) / _UINT32_MAX_F64
+        log_uniform = tl.minimum(
+            tl.maximum(libdevice.log(uniform), _F64_MIN), _F64_LOG_CAP
+        )
+        gumbel = -libdevice.log(-log_uniform)
+        gumbel_scores = exact_scores.to(tl.float64) + gumbel
+        is_nan = gumbel_scores != gumbel_scores
+        nan_index = tl.min(
+            tl.where(valid & is_nan, idx.to(tl.int64), 2147483647), axis=0
+        )
+        non_nan = tl.where(valid & ~is_nan, gumbel_scores, -float("inf"))
+        max_value = tl.max(non_nan, axis=0)
+        max_index = tl.min(
+            tl.where(
+                valid & ~is_nan & (non_nan == max_value), idx.to(tl.int64), 2147483647
+            ),
+            axis=0,
+        )
+        sampled = tl.where(nan_index != 2147483647, nan_index, max_index)
+    else:
+        # Note (Jiaxin Deng): key packs orderable score bits above a complemented
+        # index so equal scores keep input order, matching cub's stable radix sort
+        # (torch.sort) bit-for-bit at nucleus tie boundaries. -0.0 canonicalizes to
+        # +0.0 first: the zeros compare equal numerically, so bit-distinct keys
+        # would break that input-order tie rule.
+        key_scores = tl.where(scores == 0.0, 0.0, scores)
+        bits = key_scores.to(tl.int32, bitcast=True)
+        orderable = (bits ^ ((bits >> 31) | -2147483648)).to(tl.uint32).to(tl.int64)
+        biased = orderable - tl.full((), 2147483648, tl.int64)
+        idx64 = idx.to(tl.int64)
+        inv_idx = tl.full((), 4294967295, tl.int64) - idx64
+        key = (biased << 32) + inv_idx
+        key = tl.where(
+            valid, key, tl.full(key.shape, -9223372036854775807, tl.int64)
+        )
+        if USE_PARTIAL and BLOCK > PARTIAL_BLOCK:
+            if (top_k > 0) & (top_k < PARTIAL_BLOCK):
+                partial_keys = tl.topk(key, PARTIAL_BLOCK)
+                partial_orderable = (partial_keys >> 32) + tl.full(
+                    (), 2147483648, tl.int64
                 )
+                partial_bits = partial_orderable.to(tl.int32)
+                partial_bits ^= ((~partial_bits) >> 31) | -2147483648
+                partial_scores = partial_bits.to(tl.float32, bitcast=True)
+                partial_lanes = tl.arange(0, PARTIAL_BLOCK)
+                kth = tl.sum(
+                    tl.where(
+                        partial_lanes.to(tl.int64) == top_k - 1, partial_scores, 0.0
+                    ),
+                    axis=0,
+                )
+                no_nan = (
+                    tl.sum(((scores != scores) & valid).to(tl.int32), axis=0) == 0
+                )
+                finite_max = tl.max(scores, axis=0) < float("inf")
+                # note (Zhang Yiyang): Every tie at the cutoff must fit in the selected prefix.
+                fits = (tl.min(partial_scores, axis=0) < kth) & no_nan & finite_max
+                if fits:
+                    sampled, z = draw_sorted_sample(
+                        partial_keys,
+                        top_k,
+                        top_p,
+                        seed,
+                        position,
+                        VOCAB,
+                        PARTIAL_BLOCK,
+                    )
+                else:
+                    sampled, z = draw_sorted_sample(
+                        tl.sort(key, descending=True),
+                        top_k,
+                        top_p,
+                        seed,
+                        position,
+                        VOCAB,
+                        BLOCK,
+                    )
             else:
                 sampled, z = draw_sorted_sample(
                     tl.sort(key, descending=True),
@@ -445,18 +513,8 @@ def fused_seeded_sample_kernel(
                 )
         else:
             sampled, z = draw_sorted_sample(
-                tl.sort(key, descending=True),
-                top_k,
-                top_p,
-                seed,
-                position,
-                VOCAB,
-                BLOCK,
+                tl.sort(key, descending=True), top_k, top_p, seed, position, VOCAB, BLOCK
             )
-    else:
-        sampled, z = draw_sorted_sample(
-            tl.sort(key, descending=True), top_k, top_p, seed, position, VOCAB, BLOCK
-        )
 
     # Note (Jiaxin Deng): torch.argmax ranks NaN above every number, so a NaN row
     # must select its first NaN lane; comparing against a NaN max matches none.
@@ -486,6 +544,14 @@ def fused_seeded_sample_kernel(
         tl.store(output_ptr + row * FRAME_STRIDE + channel, result)
     else:
         tl.store(output_ptr + channel * output_channel_stride + row, result)
+    if FULL_VOCAB:
+        selected = tl.sum(tl.where(valid & (idx.to(tl.int64) == result), shifted, 0.0), axis=0)
+        tl.store(
+            logprobs_ptr + row * LOGPROB_ROW_STRIDE + channel * LOGPROB_CHANNEL_STRIDE,
+            selected - tl.log(z),
+        )
+    else:
+        pass
     if HIDDEN:
         # Each head publishes its code in a separate 16-bit field. Only the
         # last arrival gathers the embeddings, in their original head order.
@@ -547,6 +613,7 @@ def sample_seeded_fused(
     seam: tuple[torch.Tensor, ...] = (),
     seam_epsilon: float = 0.0,
     update_history: bool = False,
+    full_vocab_logprobs: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Single-kernel seeded sampler for vocab <= 2048.
 
@@ -637,6 +704,16 @@ def sample_seeded_fused(
         seam=seam,
         EPS=seam_epsilon,
         UPDATE_HISTORY=update_history,
+        logprobs_ptr=full_vocab_logprobs,
+        LOGPROB_ROW_STRIDE=(
+            full_vocab_logprobs.stride(0) if full_vocab_logprobs is not None else 0
+        ),
+        LOGPROB_CHANNEL_STRIDE=(
+            full_vocab_logprobs.stride(1)
+            if full_vocab_logprobs is not None and logits.ndim == 3
+            else 0
+        ),
+        FULL_VOCAB=full_vocab_logprobs is not None,
         num_warps=8 if block >= 1024 else 4,
     )
     if frames is not None:

@@ -708,7 +708,11 @@ class MossTTSLocalStreamingVocoderScheduler(
         self, payload: StagePayload
     ) -> tuple[MossTTSLocalState, torch.Tensor | None]:
         state = MossTTSLocalState.from_dict(payload.data)
+        if (payload.request.params or {}).get("return_audio") is False:
+            return state, None
         if state.audio_codes is None:
+            if state.omni_rollout is not None:
+                return state, None
             raise RuntimeError("MOSS-TTS Local vocoder requires audio_codes")
         else:
             pass
@@ -769,6 +773,14 @@ class MossTTSLocalStreamingVocoderScheduler(
             if codes is None:
                 state.audio_codes = None
                 payload.data = state.to_dict()
+                if (
+                    state.omni_rollout is not None
+                    or (payload.request.params or {}).get("return_audio") is False
+                ):
+                    payload.data.update(modality="text", text="")
+                usage = build_usage(state)
+                if usage is not None:
+                    payload.data["usage"] = usage
                 results.append(payload)
                 continue
             else:

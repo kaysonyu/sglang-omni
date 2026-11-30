@@ -11,6 +11,7 @@ from typing import Protocol
 
 import torch
 from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.runtime_context import get_serving
 from sglang.srt.sampling.sampling_params import SamplingParams
 from transformers import ProcessorMixin
 
@@ -30,6 +31,7 @@ from sglang_omni.models.moss_tts_moe.gpu_codes_buffer import (
     BufferLease,
 )
 from sglang_omni.models.moss_tts_moe.prompt import build_moss_tts_moe_prompt
+from sglang_omni.models.moss_tts_moe.rollout_trace import build_prism_rollout_trace
 from sglang_omni.models.moss_tts_moe.sglang_model import MossTTSMoESGLangModel
 from sglang_omni.proto import StagePayload
 from sglang_omni.scheduling.message import OutgoingMessage
@@ -51,12 +53,21 @@ class MoERequestData(ARRequestData):
     output_codes: list[torch.Tensor] = field(default_factory=list)
     audio_prefix_codes: torch.Tensor | None = None
     sampling_seed: int = field(default_factory=new_moss_tts_sampling_seed)
+    stop_sampling: bool = False
     engine_start_s: float = 0.0
     stream_metadata: dict[str, int | float | str | bool] | None = None
     stream_pending_codes: list[torch.Tensor] = field(default_factory=list)
     stream_first_batch_sent: bool = False
     gpu_codes_lease: BufferLease | None = None
     gpu_codes_attempted: bool = False
+    code_logprobs: list[torch.Tensor] = field(default_factory=list)
+    stop_probabilities: list[torch.Tensor] = field(default_factory=list)
+    stop_actions: list[torch.Tensor] = field(default_factory=list)
+    stop_logprobs: list[torch.Tensor] = field(default_factory=list)
+    routed_experts: list[torch.Tensor] = field(default_factory=list)
+    moe_layers: tuple[int, ...] = ()
+    admission_weight_version: str | None = None
+    model_identity: dict[str, str | int | bool] | None = None
 
 
 def moe_stream_batch_frames(
@@ -178,6 +189,10 @@ def preprocess_prism_payload(
     params = payload.request.params or {}
     tts_params = (payload.request.metadata or {}).get("tts_params") or {}
     generation = build_generation_kwargs(params, tts_params=tts_params)
+    stop_sampling = params.get("stop_sampling", tts_params.get("stop_sampling", False))
+    if type(stop_sampling) is not bool:
+        raise ValueError("Invalid MOSS-TTS MoE input: stop_sampling must be a boolean")
+    generation["stop_sampling"] = stop_sampling
     if generation.get("seed") is None:
         generation["seed"] = new_moss_tts_sampling_seed()
     else:
@@ -318,6 +333,8 @@ def preprocess_prism_payload(
         ),
         generation_kwargs=generation,
         audio_prefix_frames=prefix_frames,
+        return_logprob=bool(params.get("return_logprob", False)),
+        return_omni_rollout=bool(params.get("return_omni_rollout", False)),
     )
     return StagePayload(
         request_id=payload.request_id,
@@ -342,6 +359,34 @@ def build_prism_request(
     state = MossTTSLocalState.from_dict(payload.data)
     prompt = payload.data["prism_inputs"]
     model_config = model.config
+    admission_weight_version = None
+    if state.return_omni_rollout and not model.enable_rl:
+        raise ValueError(
+            "MOSS-TTS MoE RL trace requires enable_rl=true"
+        )
+    if model.enable_rl:
+        if state.return_omni_rollout and not state.return_logprob:
+            raise ValueError("MOSS-TTS MoE RL request requires return_logprob=true")
+        for name, expected in (
+            ("audio_top_p", 1.0),
+            ("audio_top_k", -1),
+            ("audio_repetition_penalty", 1.0),
+        ):
+            if state.generation_kwargs[name] != expected:
+                raise ValueError(
+                    f"MOSS-TTS MoE RL request requires {name}={expected}"
+                )
+        if (
+            not math.isfinite(state.generation_kwargs["audio_temperature"])
+            or state.generation_kwargs["audio_temperature"] <= 0
+        ):
+            raise ValueError(
+                "MOSS-TTS MoE RL request requires a finite positive audio temperature"
+            )
+        version = get_serving().weight_version
+        if version is None:
+            raise RuntimeError("MOSS-TTS MoE rollout requires a weight version")
+        admission_weight_version = str(version)
     max_new_tokens = state.generation_kwargs["max_new_tokens"]
     sampling = SamplingParams(
         max_new_tokens=max_new_tokens,
@@ -396,32 +441,82 @@ def build_prism_request(
             if seed is not None
             else new_moss_tts_sampling_seed()
         ),
+        stop_sampling=bool(state.generation_kwargs.get("stop_sampling", False)),
         engine_start_s=time.perf_counter(),
         stream_metadata=stream_metadata,
+        model_identity=model.model_identity,
+        moe_layers=model.moe_layers if model.route_ids is not None else (),
+        admission_weight_version=admission_weight_version,
     )
 
 
 def apply_prism_result(data: MoERequestData) -> StagePayload:
-    if not data.output_codes:
+    state = data.state
+    if not data.output_codes and not state.return_omni_rollout:
         raise RuntimeError(
             "MOSS-TTS MoE generated no audio frames. Please retry the request."
         )
     else:
         pass
-    state = data.state
-    if data.gpu_codes_lease is not None:
+    payload = data.stage_payload
+    assert payload is not None
+    channels = data.prompt["input_ids"].shape[1] - 1
+    codes = (
+        torch.stack(data.output_codes).cpu()
+        if data.output_codes
+        else torch.empty((0, channels), dtype=torch.long)
+    )
+    if data.finish_reason:
+        state.finish_reason = data.finish_reason
+    if data.weight_version is not None:
+        state.weight_version = str(data.weight_version)
+    if state.return_omni_rollout:
+        if data.admission_weight_version is None or data.weight_version is None:
+            raise RuntimeError("MOSS-TTS MoE rollout is missing its weight version")
+        if data.admission_weight_version != str(data.weight_version):
+            raise RuntimeError("MOSS-TTS MoE rollout crossed a weight update")
+        assert data.model_identity is not None
+        state.omni_rollout = build_prism_rollout_trace(
+            prompt=data.prompt,
+            codes=codes,
+            code_logprobs=(
+                torch.stack(data.code_logprobs)
+                if data.code_logprobs
+                else torch.empty((0, channels), dtype=torch.float32)
+            ),
+            stop_probabilities=torch.stack(data.stop_probabilities),
+            stop_actions=(
+                torch.stack(data.stop_actions) if data.stop_sampling else None
+            ),
+            stop_logprobs=(
+                torch.stack(data.stop_logprobs) if data.stop_sampling else None
+            ),
+            routed_experts=(
+                torch.cat(data.routed_experts) if data.moe_layers else None
+            ),
+            moe_layers=data.moe_layers,
+            finish_reason=data.finish_reason or "stop",
+            request_id=payload.request_id,
+            admission_weight_version=data.admission_weight_version,
+            model_identity=data.model_identity,
+            sampling={
+                **state.generation_kwargs,
+                "stop_sampling": data.stop_sampling,
+                "sampling_seed": data.sampling_seed,
+            },
+        )
+    return_audio = (payload.request.params or {}).get("return_audio", True)
+    if data.gpu_codes_lease is not None or not return_audio or not len(codes):
         state.audio_codes = None
     else:
-        state.audio_codes = torch.stack(data.output_codes).cpu()
+        state.audio_codes = codes
         if data.audio_prefix_codes is not None:
             state.audio_codes = torch.cat((data.audio_prefix_codes, state.audio_codes))
         else:
             pass
     state.prompt_tokens = len(data.req.origin_input_ids)
-    state.completion_tokens = len(data.output_codes)
+    state.completion_tokens = len(codes)
     state.engine_time_s = time.perf_counter() - data.engine_start_s
-    payload = data.stage_payload
-    assert payload is not None
     return StagePayload(
         request_id=payload.request_id, request=payload.request, data=state.to_dict()
     )

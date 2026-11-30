@@ -13,7 +13,10 @@ from typing import Protocol
 import torch
 from sglang.kernels.ops.attention.position import compute_position_triton
 from sglang.kernels.ops.memory.common import write_req_to_token_pool_triton
-from sglang.kernels.ops.memory.small_copy import try_small_copy
+try:
+    from sglang.kernels.ops.memory.small_copy import try_small_copy
+except ImportError:  # sglang < 0.5.23
+    try_small_copy = None
 from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.layers.attention.flashattention_backend import FlashAttentionBackend
@@ -43,6 +46,7 @@ from sglang_omni.models.moss_tts_moe.request_builders import (
     apply_prism_result,
     build_prism_request,
 )
+from sglang_omni.models.moss_tts_moe.rollout_trace import prism_model_identity
 from sglang_omni.models.moss_tts_moe.sglang_model import (
     MoEDecodeInputs,
     MoEPrefillBody,
@@ -83,33 +87,34 @@ def warmup_ar_input_kernels(
     compute_position_triton(
         prefix_lengths.to(torch.int32), sequence_lengths.to(torch.int32), 1
     )
-    for registry in registries:
-        fields = [
-            registry.get_slot(name)
-            for name in (
-                "input_ids",
-                "positions",
-                "out_cache_loc",
-                "req_pool_indices",
-                "seq_lens",
-            )
-            if registry.has_slot(name)
-        ]
-        for size in INPUT_WARMUP_SIZES:
-            if size > min(slot.buffer.numel() for slot in fields):
-                continue
-            else:
-                pass
-            # note (Zhang Yiyang): Allocator slices can shift out_cache_loc by one element and trigger another JIT variant.
-            for offset in (0, 1):
-                sources = []
-                for slot in fields:
-                    tensor = torch.zeros(size + offset, dtype=slot.dtype, device=device)
-                    start = offset if slot.name == "out_cache_loc" else 0
-                    sources.append(tensor[start : start + size])
-                destinations = [torch.empty_like(tensor) for tensor in sources]
-                copied = try_small_copy(destinations, sources)
-                assert copied
+    if try_small_copy is not None:
+        for registry in registries:
+            fields = [
+                registry.get_slot(name)
+                for name in (
+                    "input_ids",
+                    "positions",
+                    "out_cache_loc",
+                    "req_pool_indices",
+                    "seq_lens",
+                )
+                if registry.has_slot(name)
+            ]
+            for size in INPUT_WARMUP_SIZES:
+                if size > min(slot.buffer.numel() for slot in fields):
+                    continue
+                else:
+                    pass
+                # note (Zhang Yiyang): Allocator slices can shift out_cache_loc by one element and trigger another JIT variant.
+                for offset in (0, 1):
+                    sources = []
+                    for slot in fields:
+                        tensor = torch.zeros(size + offset, dtype=slot.dtype, device=device)
+                        start = offset if slot.name == "out_cache_loc" else 0
+                        sources.append(tensor[start : start + size])
+                    destinations = [torch.empty_like(tensor) for tensor in sources]
+                    copied = try_small_copy(destinations, sources)
+                    assert copied
     torch.cuda.synchronize(device)
 
 
@@ -131,19 +136,26 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
         refill_chunk_frames: int | None = 10,
         refill_chunk_count: int | None = None,
         stream_chunk_frames: int = 25,
+        enable_rl: bool = False,
+        capture_routes: bool = False,
         enable_async_decode: bool = True,
+        async_decode_min_batch_size: int = 2,
         enable_decode_attention_prologue: bool = False,
+        prefill_coalesce_requests: int = 8,
         prefill_coalesce_wait_ms: float | None = None,
+        prefill_coalesce_notice_anchor: bool = True,
         prefill_coalesce_notice_wait_ms: float | None = None,
         tp_rank: int = 0,
         tp_size: int = 1,
         nccl_port: int | None = None,
         ep_size: int | None = None,
     ) -> None:
+        if capture_routes and not enable_rl:
+            raise ValueError("capture_routes requires enable_rl=True")
         if prefill_coalesce_wait_ms is not None and (
-            not math.isfinite(prefill_coalesce_wait_ms) or prefill_coalesce_wait_ms <= 0
+            not math.isfinite(prefill_coalesce_wait_ms) or prefill_coalesce_wait_ms < 0
         ):
-            raise ValueError("prefill_coalesce_wait_ms must be finite and positive")
+            raise ValueError("prefill_coalesce_wait_ms must be finite and nonnegative")
         else:
             pass
         if prefill_coalesce_notice_wait_ms is not None and (
@@ -163,9 +175,14 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
             pass
         super().__init__(total_gpu_memory_fraction=total_gpu_memory_fraction)
         self.gpu_codes_root = gpu_codes_root
+        self.enable_rl = enable_rl
+        self.capture_routes = capture_routes
         self.enable_async_decode = enable_async_decode
+        self.async_decode_min_batch_size = async_decode_min_batch_size
         self.enable_decode_attention_prologue = enable_decode_attention_prologue
+        self.prefill_coalesce_requests = prefill_coalesce_requests
         self.prefill_coalesce_wait_ms = prefill_coalesce_wait_ms
+        self.prefill_coalesce_notice_anchor = prefill_coalesce_notice_anchor
         self.prefill_coalesce_notice_wait_ms = prefill_coalesce_notice_wait_ms
         self.initial_chunk_frames = initial_chunk_frames
         self.refill_chunk_frames = refill_chunk_frames
@@ -298,6 +315,16 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
     ) -> None:
         engine_config = resolved_view(server_args)
         model = model_worker.model_runner.model
+        model.enable_rl = self.enable_rl
+        if self.enable_rl:
+            model.model_identity = prism_model_identity(checkpoint_dir)
+        if self.capture_routes:
+            max_route_rows = model_worker.model_runner.max_total_num_tokens
+            if engine_config.cuda_graph_config.prefill.backend == "breakable":
+                max_route_rows = max(
+                    max_route_rows, max(engine_config.cuda_graph_config.prefill.bs)
+                )
+            model.enable_route_capture(max_route_rows)
         attention = model_worker.model_runner.attn_backend
         if isinstance(attention, FlashAttentionBackend):
             # note (Zhang Yiyang): Fixed split counts keep eager and captured attention reductions identical.
@@ -352,7 +379,10 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
             else:
                 pass
             model.decode_inputs = MoEDecodeInputs(
-                model.config, max(get_decode_cuda_graph_bs(server_args)), model.device
+                model.config,
+                max(get_decode_cuda_graph_bs(server_args)),
+                model.device,
+                enable_rl=self.enable_rl,
             )
         else:
             pass
@@ -410,14 +440,15 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
     def extra_scheduler_kwargs(self) -> SchedulerExtras[MoERequestData]:
         return {
             "enable_async_decode": self.enable_async_decode,
+            "async_decode_min_batch_size": self.async_decode_min_batch_size,
             "async_decode_resolve_before_prefill": True,
-            "prefill_coalesce_requests": 8,
+            "prefill_coalesce_requests": self.prefill_coalesce_requests,
             "prefill_coalesce_wait_ms": (
                 32.0
                 if self.prefill_coalesce_wait_ms is None
                 else self.prefill_coalesce_wait_ms
             ),
-            "prefill_coalesce_notice_anchor": True,
+            "prefill_coalesce_notice_anchor": self.prefill_coalesce_notice_anchor,
             "prefill_coalesce_notice_wait_ms": (
                 12.0
                 if self.prefill_coalesce_notice_wait_ms is None

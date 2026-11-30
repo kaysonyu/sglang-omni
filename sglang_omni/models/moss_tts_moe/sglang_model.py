@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import re
 import weakref
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -62,14 +63,21 @@ class MoEBatchInputs:
     successor_codes: torch.Tensor
     sample_indices: torch.Tensor
     sample: FrameSampler
+    code_logprobs: torch.Tensor | None = None
 
 
 class MoEDecodeInputs:
     """Stable typed inputs and per-request sampling buffers for decode graphs."""
 
     def __init__(
-        self, config: PretrainedConfig, capacity: int, device: torch.device
+        self,
+        config: PretrainedConfig,
+        capacity: int,
+        device: torch.device,
+        *,
+        enable_rl: bool = False,
     ) -> None:
+        self.enable_rl = enable_rl
         self.rows = torch.zeros(
             capacity, config.n_vq + 1, dtype=torch.long, device=device
         )
@@ -85,7 +93,9 @@ class MoEDecodeInputs:
             capacity, config.n_vq, dtype=torch.long, device=device
         )
         self.sample_indices = torch.arange(capacity, device=device)
-        self.host_sampling = torch.zeros(6, capacity, dtype=torch.long)
+        self.host_sampling = torch.zeros(
+            6, capacity, dtype=torch.long, pin_memory=device.type == "cuda"
+        )
         self.host_sampling[:3].view(torch.float32)[:, :capacity].fill_(1)
         self.host_sampling[3].fill_(1)
         self.sampling_buffer = self.host_sampling.to(device, copy=True)
@@ -95,6 +105,15 @@ class MoEDecodeInputs:
         self.sampling_ints = self.sampling_buffer[3:]
         self.temperature, self.top_p, self.penalty = self.sampling_floats.unbind()
         self.top_k, self.seeds, self.positions = self.sampling_ints.unbind()
+        self.stop_ones = torch.ones(capacity, dtype=torch.float32, device=device)
+        self.stop_neg_ones = torch.full((capacity,), -1, dtype=torch.long, device=device)
+        self.stop_seeds = torch.empty(capacity, dtype=torch.long, device=device)
+        self.stop_positions = torch.empty(capacity, dtype=torch.long, device=device)
+        self.stop_logprobs = (
+            torch.empty(capacity, dtype=torch.float32, device=device)
+            if enable_rl
+            else None
+        )
         self.previous_upload = None
         self.rows_cpu = torch.zeros_like(
             self.rows, device="cpu", pin_memory=device.type == "cuda"
@@ -110,12 +129,18 @@ class MoEDecodeInputs:
             dtype=torch.bool,
             device=device,
         )
+        self.code_logprobs = (
+            torch.empty(capacity, config.n_vq, dtype=torch.float32, device=device)
+            if enable_rl
+            else None
+        )
 
     def for_batch(self, batch_size: int) -> MoEBatchInputs:
-        sample_tokens = (
-            sample_seeded_fused
-            if self.rows.is_cuda and self.history.shape[-1] <= MAX_FUSED_SAMPLE_VOCAB
-            else sample_seeded_branchless
+        code_logprobs = (
+            self.code_logprobs[:batch_size] if self.code_logprobs is not None else None
+        )
+        use_fused = (
+            self.rows.is_cuda and self.history.shape[-1] <= MAX_FUSED_SAMPLE_VOCAB
         )
 
         def sample(logits: torch.Tensor, channel: int) -> torch.Tensor:
@@ -125,7 +150,19 @@ class MoEDecodeInputs:
                 torch.where(logits < 0, logits * penalty, logits / penalty),
                 logits,
             )
-            return sample_tokens(
+            if use_fused:
+                return sample_seeded_fused(
+                    logits,
+                    temperature=self.temperature[:batch_size],
+                    top_p=self.top_p[:batch_size],
+                    top_k=self.top_k[:batch_size],
+                    seeds=self.seeds[:batch_size],
+                    positions=self.positions[:batch_size] + channel,
+                    full_vocab_logprobs=(
+                        code_logprobs[:, channel] if code_logprobs is not None else None
+                    ),
+                )
+            actions = sample_seeded_branchless(
                 logits,
                 temperature=self.temperature[:batch_size],
                 top_p=self.top_p[:batch_size],
@@ -133,6 +170,13 @@ class MoEDecodeInputs:
                 seeds=self.seeds[:batch_size],
                 positions=self.positions[:batch_size] + channel,
             )
+            if code_logprobs is not None:
+                temp = self.temperature[:batch_size].clamp(min=1e-8).unsqueeze(-1)
+                lp = F.log_softmax(logits.float() / temp, dim=-1)
+                code_logprobs[:, channel].copy_(
+                    lp.gather(1, actions.unsqueeze(-1)).squeeze(-1)
+                )
+            return actions
 
         return MoEBatchInputs(
             rows=self.rows[:batch_size],
@@ -143,12 +187,19 @@ class MoEDecodeInputs:
             successor_codes=self.successor_codes[:batch_size],
             sample_indices=self.sample_indices[:batch_size],
             sample=sample,
+            code_logprobs=code_logprobs,
         )
 
 
 class MoEDecoderLayer(nn.Module):
     def __init__(
-        self, config: PretrainedConfig, *, layer_id: int, mlp_only: bool
+        self,
+        config: PretrainedConfig,
+        *,
+        layer_id: int,
+        mlp_only: bool,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
     ) -> None:
         super().__init__()
         self.mlp_only = mlp_only
@@ -156,7 +207,11 @@ class MoEDecoderLayer(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps
         )
         self.mlp = Qwen3MLP(
-            config.hidden_size, config.intermediate_size, config.hidden_act
+            config.hidden_size,
+            config.intermediate_size,
+            config.hidden_act,
+            quant_config=quant_config,
+            prefix=f"{prefix}.mlp" if prefix else "mlp",
         )
         if not mlp_only:
             self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -169,8 +224,10 @@ class MoEDecoderLayer(nn.Module):
                 rope_scaling=config.rope_parameters,
                 head_dim=config.head_dim,
                 max_position_embeddings=config.max_position_embeddings,
+                quant_config=quant_config,
                 rms_norm_eps=config.rms_norm_eps,
                 attention_bias=config.attention_bias,
+                prefix=f"{prefix}.self_attn" if prefix else "self_attn",
             )
             self.self_attn.o_proj.reduce_results = True
         else:
@@ -198,7 +255,11 @@ class MoEDecoderLayer(nn.Module):
 
 
 class MoETransformer(nn.Module):
-    def __init__(self, config: PretrainedConfig) -> None:
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        quant_config: QuantizationConfig | None = None,
+    ) -> None:
         super().__init__()
         language = config.language_config
         self.embed_tokens = nn.Embedding(language.vocab_size, language.hidden_size)
@@ -207,18 +268,57 @@ class MoETransformer(nn.Module):
                 language,
                 layer_id=index,
                 mlp_only=index in config.prism_mlp_only_layers,
+                quant_config=quant_config,
+                prefix=f"transformer.layers.{index}",
             )
             for index in range(config.prism_topology.num_layers)
         )
 
         for index in config.prism_moe_layers:
-            self.layers[index].mlp = MossTTSMoESparseBlock(config, index)
+            self.layers[index].mlp = MossTTSMoESparseBlock(
+                config, index, quant_config=quant_config
+            )
+
+
+_PER_EXPERT_WEIGHT = re.compile(
+    r"(transformer\.layers\.\d+\.mlp\.experts)\.(gate_up_proj|down_proj)\.(\d+)$"
+)
 
 
 class MossTTSMoESGLangModel(nn.Module):
     stop_head_stream: torch.cuda.Stream | None = None
     fused_decode_history = False
     reported_seams = False
+    enable_rl: bool = False
+    model_identity: dict[str, str | int | bool] | None = None
+    moe_layers: tuple[int, ...] = ()
+    route_ids: torch.Tensor | None = None
+    _initial_weights_loaded: bool = False
+
+    def rollout_model_info(self) -> dict[str, object]:
+        info: dict[str, object] = {
+            "enable_rl": self.enable_rl,
+            "captures_routed_experts": self.route_ids is not None,
+            "moe_layers": list(self.moe_layers),
+        }
+        if self.model_identity is not None:
+            info["model_identity"] = self.model_identity
+        return info
+
+    def enable_route_capture(self, max_rows: int) -> None:
+        moe_layers = tuple(getattr(self.config, "prism_moe_layers", None) or ())
+        if not moe_layers:
+            raise ValueError("capture_routes requires a MoE checkpoint")
+        self.moe_layers = moe_layers
+        self.route_ids = torch.empty(
+            (max_rows, len(moe_layers), self.config.prism_moe_router_topk),
+            dtype=torch.uint8,
+            device=self.device,
+        )
+        for position, layer_index in enumerate(moe_layers):
+            mlp = self.transformer.layers[layer_index].mlp
+            assert isinstance(mlp, MossTTSMoESparseBlock)
+            mlp.route_ids = self.route_ids[:, position, :]
 
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
@@ -232,10 +332,7 @@ class MossTTSMoESGLangModel(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        if quant_config is not None:
-            raise ValueError("MOSS-TTS MoE does not support quantized weights yet")
-        else:
-            pass
+        self.quant_config = quant_config
         tensor_parallel_size = get_parallel().tp_size
         language = config.language_config
         partition_dimensions = (
@@ -255,7 +352,7 @@ class MossTTSMoESGLangModel(nn.Module):
         self.topology = config.prism_topology
         self.n_vq = config.n_vq
         self.hidden_size = config.language_config.hidden_size
-        self.transformer = MoETransformer(config)
+        self.transformer = MoETransformer(config, quant_config=quant_config)
         self.prediction_norms = nn.ModuleList(
             RMSNorm(self.hidden_size, eps=config.language_config.rms_norm_eps)
             for _ in range(self.topology.num_prediction_norms)
@@ -450,7 +547,14 @@ class MossTTSMoESGLangModel(nn.Module):
                 )
                 return LogitsProcessorOutput(
                     next_token_logits=stop_logits[inputs.sample_indices],
-                    customized_info={"audio_codes": frames[inputs.sample_indices]},
+                    customized_info={
+                        "audio_codes": frames[inputs.sample_indices],
+                        **(
+                            {"code_logprobs": inputs.code_logprobs}
+                            if self.enable_rl and inputs.code_logprobs is not None
+                            else {}
+                        ),
+                    },
                 )
             finally:
                 self.model.inputs = self.model.capture_inputs
@@ -514,13 +618,133 @@ class MossTTSMoESGLangModel(nn.Module):
         assert stop_logits is not None
         return LogitsProcessorOutput(
             next_token_logits=stop_logits,
-            customized_info={"audio_codes": frames},
+            customized_info={
+                "audio_codes": frames,
+                **(
+                    {"code_logprobs": inputs.code_logprobs}
+                    if self.enable_rl and inputs.code_logprobs is not None
+                    else {}
+                ),
+            },
         )
+
+    @staticmethod
+    def _is_online_quant_scale(name: str) -> bool:
+        return name.endswith(
+            (
+                ".weight_scale",
+                ".weight_scale_inv",
+                ".input_scale",
+                ".w13_weight_scale",
+                ".w2_weight_scale",
+                ".w13_weight_scale_inv",
+                ".w2_weight_scale_inv",
+                ".w13_input_scale",
+                ".w2_input_scale",
+            )
+        )
+
+    def _update_fp8_expert_weight(
+        self,
+        experts: nn.Module,
+        param: nn.Parameter,
+        shard: str,
+        expert_index: int,
+        weight: torch.Tensor,
+    ) -> None:
+        from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
+
+        if experts.moe_tp_size != 1 or experts.moe_ep_size != 1:
+            raise NotImplementedError(
+                "Live online FP8 per-expert update currently supports TP=1, EP=1"
+            )
+        dest = param.data[expert_index]
+        if tuple(dest.shape) != tuple(weight.shape):
+            raise ValueError(
+                f"Invalid FP8 expert tensor shape: {weight.shape}, expected {dest.shape}"
+            )
+        q_weight, scale = scaled_fp8_quant(
+            weight.to(device=param.device, dtype=self.dtype).contiguous()
+        )
+        dest.copy_(q_weight)
+        scale_param = (
+            experts.w13_weight_scale if shard == "w13" else experts.w2_weight_scale
+        )
+        scale_param.data[expert_index].copy_(scale.reshape(()))
+
+    def _update_fp8_linear_weight(
+        self,
+        target: str,
+        param: nn.Parameter,
+        shard: str | int | None,
+        weight: torch.Tensor,
+    ) -> None:
+        from sglang.kernels.ops.quantization.fp8_kernel import per_token_group_quant_fp8
+        from sglang.srt.layers.quantization.fp8_utils import input_to_float8
+
+        module = self.get_submodule(target.rsplit(".", 1)[0])
+        weight_scale = getattr(module, "weight_scale", None)
+        if weight_scale is None:
+            raise RuntimeError(
+                f"Expected weight_scale on FP8 linear module for {target}"
+            )
+        w = weight.to(device=param.device, dtype=self.dtype).contiguous()
+        # Fp8LinearMethod.process_weights_after_loading stores weight transposed (K, N)
+        # and per-channel weight_scale as (1, N) on Hopper (cutlass_fp8_supported).
+        is_per_channel = weight_scale.numel() == param.shape[1] and param.shape[1] > 1
+        if is_per_channel:
+            q_w, w_s = per_token_group_quant_fp8(w, w.shape[-1])
+            q_t = q_w.t()
+            s_t = w_s.t().contiguous()
+        else:
+            if shard is not None:
+                raise NotImplementedError(
+                    f"Per-tensor live FP8 update not supported for sharded linear {target}"
+                )
+            q_w, w_s = input_to_float8(w)
+            q_t = q_w.t()
+            s_t = w_s
+
+        if shard is None:
+            if tuple(param.shape) != tuple(q_t.shape):
+                raise ValueError(
+                    f"Invalid FP8 linear shape for {target}: {q_t.shape}, expected {param.shape}"
+                )
+            param.data.copy_(q_t)
+            weight_scale.data.copy_(s_t.reshape(weight_scale.shape))
+        elif shard in ("q", "k", "v"):
+            q_size = module.num_heads * module.head_size
+            kv_size = module.num_kv_heads * module.head_size
+            if shard == "q":
+                start, size = 0, q_size
+            elif shard == "k":
+                start, size = q_size, kv_size
+            else:
+                start, size = q_size + kv_size, kv_size
+            param.data[:, start : start + size].copy_(q_t)
+            weight_scale.data[:, start : start + size].copy_(s_t)
+        elif isinstance(shard, int):
+            tp_size = getattr(module, "tp_size", 1)
+            if tp_size != 1:
+                raise NotImplementedError(
+                    f"Live online FP8 sharded update currently supports TP=1 ({target})"
+                )
+            start = sum(module.output_sizes[:shard])
+            size = module.output_sizes[shard]
+            param.data[:, start : start + size].copy_(q_t)
+            weight_scale.data[:, start : start + size].copy_(s_t)
+        else:
+            raise ValueError(f"Unsupported FP8 shard {shard!r} for {target}")
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
         params = dict(self.named_parameters())
+        online_quant = self.quant_config is not None and not getattr(
+            self.quant_config, "is_checkpoint_fp8_serialized", False
+        )
         mapping = {}
         for name in params:
+            if online_quant and self._is_online_quant_scale(name):
+                continue
             if ".qkv_proj." in name:
                 for projection, shard in (
                     ("q_proj", "q"),
@@ -548,13 +772,68 @@ class MossTTSMoESGLangModel(nn.Module):
         for name, weight in weights:
             if name in seen:
                 raise ValueError(f"Duplicate checkpoint tensor: {name}")
+            per_expert = _PER_EXPERT_WEIGHT.fullmatch(name)
+            if per_expert is not None:
+                prefix, projection, expert_str = per_expert.groups()
+                expert_index = int(expert_str)
+                shard = "w13" if projection == "gate_up_proj" else "w2"
+                target = f"{prefix}.{'w13_weight' if shard == 'w13' else 'w2_weight'}"
+                if target not in params:
+                    raise ValueError(f"Unexpected expert checkpoint tensor: {name}")
+                param = params[target]
+                experts = self.get_submodule(prefix)
+                if (
+                    self._initial_weights_loaded
+                    and param.dtype == torch.float8_e4m3fn
+                    and weight.dtype != torch.float8_e4m3fn
+                ):
+                    self._update_fp8_expert_weight(
+                        experts, param, shard, expert_index, weight
+                    )
+                elif experts.moe_tp_size == 1 and experts.moe_ep_size == 1:
+                    dest = param.data[expert_index]
+                    if tuple(dest.shape) != tuple(weight.shape):
+                        raise ValueError(
+                            f"Invalid expert tensor shape for {name}: {weight.shape}, expected {dest.shape}"
+                        )
+                    dest.copy_(weight)
+                else:
+                    projections = (
+                        zip(("w1", "w3"), weight.chunk(2, dim=0))
+                        if shard == "w13"
+                        else (("w2", weight),)
+                    )
+                    for proj, proj_weight in projections:
+                        experts.weight_loader(
+                            param,
+                            proj_weight,
+                            f"{prefix}.{projection}.weight",
+                            shard_id=proj,
+                            expert_id=expert_index,
+                        )
+                seen.add(name)
+                loaded_parameters.add(target)
+                continue
             elif name not in mapping:
                 raise ValueError(f"Unexpected checkpoint tensor: {name}")
             else:
                 pass
             target, shard = mapping[name]
             param = params[target]
-            if shard in ("w13", "w2"):
+            if (
+                self._initial_weights_loaded
+                and param.dtype == torch.float8_e4m3fn
+                and weight.dtype != torch.float8_e4m3fn
+            ):
+                if shard in ("w13", "w2"):
+                    experts = self.get_submodule(target.rsplit(".", 1)[0])
+                    for expert_index, expert_weight in enumerate(weight.unbind(0)):
+                        self._update_fp8_expert_weight(
+                            experts, param, shard, expert_index, expert_weight
+                        )
+                else:
+                    self._update_fp8_linear_weight(target, param, shard, weight)
+            elif shard in ("w13", "w2"):
                 experts = self.get_submodule(target.rsplit(".", 1)[0])
                 if experts.moe_tp_size == 1 and experts.moe_ep_size == 1:
                     param.weight_loader(param, weight, f"{name}.weight", shard_id=shard)
@@ -604,20 +883,28 @@ class MossTTSMoESGLangModel(nn.Module):
                 loader(param, weight)
             seen.add(name)
             loaded_parameters.add(target)
-        missing = set(mapping) - seen
-        unloaded = set(params) - loaded_parameters
-        if missing or unloaded:
-            raise ValueError(
-                f"Incomplete MOSS-TTS MoE checkpoint: missing={sorted(missing)}, "
-                f"unloaded_parameters={sorted(unloaded)}"
-            )
-        else:
-            pass
-        self.loaded_checkpoint_tensors = frozenset(seen)
+        if not self._initial_weights_loaded:
+            expected_params = {
+                name
+                for name in params
+                if not (online_quant and self._is_online_quant_scale(name))
+            }
+            missing = set(mapping) - seen
+            unloaded = expected_params - loaded_parameters
+            if missing or unloaded:
+                raise ValueError(
+                    f"Incomplete MOSS-TTS MoE checkpoint: missing={sorted(missing)}, "
+                    f"unloaded_parameters={sorted(unloaded)}"
+                )
+            else:
+                pass
+            self.loaded_checkpoint_tensors = frozenset(seen)
+            self._initial_weights_loaded = True
 
     def decode_with_feedback(self, inputs, positions, forward_batch):
         """Carry a layer's rounded residual into the next norm and sample directly into the frame."""
         buffers = self.decode_inputs
+        code_logprobs = inputs.code_logprobs
         hidden = self.prepare_inputs(inputs, decode_target=True)
         prepared = None
         seam_count = 0
@@ -764,6 +1051,11 @@ class MossTTSMoESGLangModel(nn.Module):
                     weights=weights,
                     arrivals=buffers.arrivals,
                     update_history=True,
+                    full_vocab_logprobs=(
+                        code_logprobs[:, first:end]
+                        if code_logprobs is not None
+                        else None
+                    ),
                 )
                 if seam:
                     seam_hidden = hidden
@@ -812,7 +1104,15 @@ class MossTTSMoESGLangModel(nn.Module):
         assert stop_logits is not None
         torch.cuda.current_stream().wait_stream(self.stop_head_stream)
         return LogitsProcessorOutput(
-            next_token_logits=stop_logits, customized_info={"audio_codes": frames}
+            next_token_logits=stop_logits,
+            customized_info={
+                "audio_codes": frames,
+                **(
+                    {"code_logprobs": code_logprobs}
+                    if self.enable_rl and code_logprobs is not None
+                    else {}
+                ),
+            },
         )
 
 
@@ -842,9 +1142,9 @@ class MoEPrefillBody(nn.Module):
             torch.zeros(capacity, dtype=torch.bool, device=owner.device),
             persistent=False,
         )
-        self.capture_inputs = MoEDecodeInputs(owner.config, 1, owner.device).for_batch(
-            1
-        )
+        self.capture_inputs = MoEDecodeInputs(
+            owner.config, 1, owner.device, enable_rl=owner.enable_rl
+        ).for_batch(1)
         self.inputs = self.capture_inputs
         self.mask[0] = True
 

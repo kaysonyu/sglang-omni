@@ -80,6 +80,8 @@ class MossTTSMoEPipelineConfig(PipelineConfig):
         "tts_engine": EngineStageConfig
     }
     stages: list[StageConfig] = Field(default_factory=stages)
+    enable_rl: bool = False
+    capture_routes: bool = False
     mps: Literal["off", "on", "auto"] = "auto"
     vocoder_cuda_graph: bool | None = True
     codec_model_path: str = "OpenMOSS-Team/MOSS-Audio-Tokenizer-v2"
@@ -115,13 +117,18 @@ class MossTTSMoEPipelineConfig(PipelineConfig):
             }
         elif stage_name == "tts_engine":
             vocoder_factory = self.stage_named("vocoder").factory
-            return {
+            kwargs: dict[str, str | int | bool | None] = {
                 "gpu_codes_handoff": self.use_gpu_codes_handoff(),
                 "initial_chunk_frames": vocoder_factory.initial_chunk_frames,
                 "refill_chunk_frames": vocoder_factory.refill_chunk_frames,
                 "refill_chunk_count": vocoder_factory.refill_chunk_count,
                 "stream_chunk_frames": vocoder_factory.stream_chunk_frames,
             }
+            if self.enable_rl:
+                kwargs["enable_rl"] = True
+                if self.capture_routes:
+                    kwargs["capture_routes"] = True
+            return kwargs
         else:
             pass
         if stage_name == "preprocessing":

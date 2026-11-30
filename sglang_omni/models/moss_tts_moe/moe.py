@@ -5,13 +5,19 @@ import torch
 import torch.nn.functional as F
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.models.qwen3 import Qwen3MLP
 from torch import nn
 from transformers import PretrainedConfig
 
 
 class MossTTSMoESparseBlock(nn.Module):
-    def __init__(self, config: PretrainedConfig, layer_id: int) -> None:
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        layer_id: int,
+        quant_config: QuantizationConfig | None = None,
+    ) -> None:
         super().__init__()
         self.top_k = config.prism_moe_router_topk
         hidden_size = config.language_config.hidden_size
@@ -24,6 +30,7 @@ class MossTTSMoESparseBlock(nn.Module):
             hidden_size=hidden_size,
             intermediate_size=config.prism_moe_ffn_hidden_size,
             layer_id=layer_id,
+            quant_config=quant_config,
             apply_router_weight_on_input=False,
             reduce_results=True,
             use_weight_loader_fused=True,
@@ -31,15 +38,24 @@ class MossTTSMoESparseBlock(nn.Module):
         )
         shared_size = config.prism_moe_shared_expert_intermediate_size
         self.shared_expert = (
-            Qwen3MLP(hidden_size, shared_size, config.language_config.hidden_act)
+            Qwen3MLP(
+                hidden_size,
+                shared_size,
+                config.language_config.hidden_act,
+                quant_config=quant_config,
+                prefix=f"transformer.layers.{layer_id}.mlp.shared_expert",
+            )
             if shared_size is not None
             else None
         )
+        self.route_ids: torch.Tensor | None = None
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         with torch.autocast(device_type=hidden_states.device.type, enabled=False):
             router_logits = F.linear(hidden_states.float(), self.gate.weight)
         scores, indices = torch.topk(router_logits, self.top_k, dim=-1)
+        if self.route_ids is not None:
+            self.route_ids[: indices.shape[0]].copy_(indices)
         routing = StandardTopKOutput(
             torch.softmax(scores, dim=-1), indices.to(torch.int32), router_logits
         )

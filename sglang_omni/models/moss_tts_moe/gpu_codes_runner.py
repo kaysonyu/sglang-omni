@@ -191,13 +191,13 @@ class GpuCodesRunner(MossTTSMoEModelRunner):
 
     def post_decode_resolve(
         self,
-        launch_buf: torch.Tensor,
+        launch_buf: torch.Tensor | object,
         result: GenerationBatchResult,
         forward_batch: ForwardBatch | None,
         schedule_batch: ScheduleBatch,
         requests: list[SchedulerRequest],
     ) -> None:
-        if launch_buf.ndim == 2:
+        if not isinstance(launch_buf, torch.Tensor) or launch_buf.ndim == 2:
             super().post_decode_resolve(
                 launch_buf, result, forward_batch, schedule_batch, requests
             )
