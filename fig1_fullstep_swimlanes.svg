@@ -1,0 +1,516 @@
+<svg viewBox="0 0 1060 770" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Full-step GPU-0 nsys swimlane comparison">
+<defs>
+  <pattern id="diag-ext" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+    <line x1="0" y1="0" x2="0" y2="8" stroke="#c59b6d" stroke-width="2" opacity="0.45"/>
+  </pattern>
+</defs>
+<rect x="0" y="0" width="1060" height="770" fill="#fcfdfe" stroke="#d6e2ea" rx="10"/>
+<g font-size="11.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" fill="#1b2a36">
+  <rect x="20" y="13" width="13" height="11" fill="#1b798e" rx="2"/><text x="38" y="23">Omni AR (CUDA Graph+Prefill)</text>
+  <rect x="216" y="13" width="13" height="11" fill="#d9534f" rx="2"/><text x="234" y="23">Ref Codec / Inter-Req Vocoder</text>
+  <rect x="422" y="13" width="13" height="11" fill="#2a9d8f" rx="2"/><text x="440" y="23">Decoupled 16kHz /vocode_batch</text>
+  <rect x="642" y="13" width="13" height="11" fill="#8e44ad" rx="2"/><text x="660" y="23">Colocated vLLM ASR</text>
+  <rect x="786" y="13" width="13" height="11" fill="#1e8259" rx="2"/><text x="804" y="23">Megatron Compute</text>
+  <rect x="922" y="13" width="13" height="11" fill="#d9822b" rx="2"/><text x="940" y="23">NCCL + IPC UW</text>
+</g>
+<g stroke="#e5eef3" stroke-width="1">
+  <line x1="196.00" y1="36" x2="196.00" y2="728"/>
+  <line x1="261.73" y1="36" x2="261.73" y2="728"/>
+  <line x1="327.45" y1="36" x2="327.45" y2="728"/>
+  <line x1="393.18" y1="36" x2="393.18" y2="728"/>
+  <line x1="458.90" y1="36" x2="458.90" y2="728"/>
+  <line x1="524.63" y1="36" x2="524.63" y2="728"/>
+  <line x1="590.35" y1="36" x2="590.35" y2="728"/>
+  <line x1="656.08" y1="36" x2="656.08" y2="728"/>
+  <line x1="721.80" y1="36" x2="721.80" y2="728"/>
+  <line x1="787.53" y1="36" x2="787.53" y2="728"/>
+  <line x1="853.25" y1="36" x2="853.25" y2="728"/>
+  <line x1="918.98" y1="36" x2="918.98" y2="728"/>
+  <line x1="984.71" y1="36" x2="984.71" y2="728"/>
+</g>
+<rect x="14" y="42.0" width="1032" height="166.0" fill="#ffffff" stroke="#d5e2ea" rx="7"/>
+<rect x="196.0" y="66.0" width="824.39" height="120.0" fill="#f7fafc" stroke="#dce7ee" rx="3"/>
+<rect x="867.27" y="66.0" width="58.76" height="120.0" fill="#ebf7f1" opacity="0.65"/>
+<rect x="926.03" y="66.0" width="94.36" height="120.0" fill="#fdf4e3" opacity="0.72"/>
+<rect x="22" y="48.0" width="8" height="13" fill="#8e44ad" rx="2"/><text x="35" y="59.0" font-size="12.2" font-weight="700" fill="#123d4d">A · b0_grpo_0ref_nsys (Stock 0-Ref GRPO w/ TRACE_COLOC_ASR=1)</text><text x="1034" y="59.0" font-size="11" fill="#586b7a" text-anchor="end">25.09s nsys window · All 5 GPU-0 processes captured</text>
+<text x="188.0" y="83.5" font-size="10.8" font-weight="600" fill="#2c4a57" text-anchor="end">Omni AR Engine</text><line x1="196.0" y1="88.5" x2="1020.39" y2="88.5" stroke="#e6eff4" stroke-width="0.8"/>
+<rect x="196.00" y="73.80" width="1.64" height="14.70" fill="#1b798e" opacity="0.90"/>
+<rect x="197.64" y="71.00" width="16.43" height="17.50" fill="#1b798e" opacity="0.98"/>
+<rect x="214.07" y="73.80" width="1.64" height="14.70" fill="#1b798e" opacity="0.90"/>
+<rect x="215.72" y="71.00" width="67.37" height="17.50" fill="#1b798e" opacity="0.98"/>
+<rect x="283.09" y="73.80" width="1.64" height="14.70" fill="#1b798e" opacity="0.90"/>
+<rect x="284.73" y="71.00" width="39.44" height="17.50" fill="#1b798e" opacity="0.98"/>
+<rect x="324.16" y="73.80" width="1.64" height="14.70" fill="#1b798e" opacity="0.90"/>
+<rect x="325.81" y="76.60" width="1.64" height="11.90" fill="#1b798e" opacity="0.80"/>
+<rect x="327.45" y="73.80" width="105.16" height="14.70" fill="#1b798e" opacity="0.90"/>
+<rect x="432.61" y="71.00" width="1.64" height="17.50" fill="#1b798e" opacity="0.98"/>
+<rect x="434.25" y="73.80" width="27.93" height="14.70" fill="#1b798e" opacity="0.90"/>
+<rect x="1011.00" y="79.40" width="3.29" height="9.10" fill="#4146a6" opacity="0.68"/>
+<rect x="1014.28" y="73.80" width="3.29" height="14.70" fill="#4146a6" opacity="0.90"/>
+<rect x="1017.57" y="71.00" width="3.29" height="17.50" fill="#4146a6" opacity="0.98"/>
+<text x="188.0" y="106.0" font-size="10.8" font-weight="600" fill="#2c4a57" text-anchor="end">Codec / Vocoder</text><line x1="196.0" y1="111.0" x2="1020.39" y2="111.0" stroke="#e6eff4" stroke-width="0.8"/>
+<rect x="196.00" y="101.90" width="1.64" height="9.10" fill="#d9534f" opacity="0.68"/>
+<rect x="209.15" y="101.90" width="1.64" height="9.10" fill="#d9534f" opacity="0.68"/>
+<rect x="210.79" y="99.10" width="3.29" height="11.90" fill="#d9534f" opacity="0.80"/>
+<rect x="214.07" y="96.30" width="1.64" height="14.70" fill="#d9534f" opacity="0.90"/>
+<rect x="225.58" y="101.90" width="1.64" height="9.10" fill="#d9534f" opacity="0.68"/>
+<rect x="227.22" y="99.10" width="1.64" height="11.90" fill="#d9534f" opacity="0.80"/>
+<rect x="325.81" y="101.90" width="1.64" height="9.10" fill="#d9534f" opacity="0.68"/>
+<rect x="327.45" y="96.30" width="3.29" height="14.70" fill="#d9534f" opacity="0.90"/>
+<rect x="462.19" y="105.05" width="1.64" height="5.95" fill="#d9534f" opacity="0.55"/>
+<rect x="463.83" y="96.30" width="1.64" height="14.70" fill="#d9534f" opacity="0.90"/>
+<rect x="465.47" y="93.50" width="1.64" height="17.50" fill="#d9534f" opacity="0.98"/>
+<rect x="467.12" y="99.10" width="1.64" height="11.90" fill="#d9534f" opacity="0.80"/>
+<text x="188.0" y="128.5" font-size="10.8" font-weight="600" fill="#2c4a57" text-anchor="end">Colocated ASR</text><line x1="196.0" y1="133.5" x2="1020.39" y2="133.5" stroke="#e6eff4" stroke-width="0.8"/>
+<rect x="274.87" y="124.40" width="4.93" height="9.10" fill="#8e44ad" opacity="0.68"/>
+<rect x="279.80" y="121.60" width="1.64" height="11.90" fill="#8e44ad" opacity="0.80"/>
+<rect x="281.44" y="124.40" width="9.86" height="9.10" fill="#8e44ad" opacity="0.68"/>
+<rect x="291.30" y="127.55" width="1.64" height="5.95" fill="#8e44ad" opacity="0.55"/>
+<rect x="292.95" y="124.40" width="16.43" height="9.10" fill="#8e44ad" opacity="0.68"/>
+<rect x="309.38" y="127.55" width="1.64" height="5.95" fill="#8e44ad" opacity="0.55"/>
+<rect x="311.02" y="124.40" width="9.86" height="9.10" fill="#8e44ad" opacity="0.68"/>
+<rect x="320.88" y="127.55" width="1.64" height="5.95" fill="#8e44ad" opacity="0.55"/>
+<rect x="322.52" y="124.40" width="16.43" height="9.10" fill="#8e44ad" opacity="0.68"/>
+<rect x="338.95" y="127.55" width="1.64" height="5.95" fill="#8e44ad" opacity="0.55"/>
+<rect x="340.60" y="124.40" width="92.02" height="9.10" fill="#8e44ad" opacity="0.68"/>
+<rect x="432.61" y="121.60" width="4.93" height="11.90" fill="#8e44ad" opacity="0.80"/>
+<rect x="437.54" y="124.40" width="24.65" height="9.10" fill="#8e44ad" opacity="0.68"/>
+<rect x="462.19" y="121.60" width="3.29" height="11.90" fill="#8e44ad" opacity="0.80"/>
+<rect x="465.47" y="124.40" width="13.15" height="9.10" fill="#8e44ad" opacity="0.68"/>
+<rect x="478.62" y="121.60" width="1.64" height="11.90" fill="#8e44ad" opacity="0.80"/>
+<rect x="480.26" y="124.40" width="14.79" height="9.10" fill="#8e44ad" opacity="0.68"/>
+<rect x="495.05" y="121.60" width="1.64" height="11.90" fill="#8e44ad" opacity="0.80"/>
+<rect x="496.69" y="124.40" width="3.29" height="9.10" fill="#8e44ad" opacity="0.68"/>
+<rect x="499.98" y="121.60" width="11.50" height="11.90" fill="#8e44ad" opacity="0.80"/>
+<rect x="511.48" y="124.40" width="4.93" height="9.10" fill="#8e44ad" opacity="0.68"/>
+<rect x="516.41" y="121.60" width="1.64" height="11.90" fill="#8e44ad" opacity="0.80"/>
+<rect x="518.05" y="124.40" width="1.64" height="9.10" fill="#8e44ad" opacity="0.68"/>
+<rect x="519.70" y="121.60" width="1.64" height="11.90" fill="#8e44ad" opacity="0.80"/>
+<rect x="521.34" y="124.40" width="11.50" height="9.10" fill="#8e44ad" opacity="0.68"/>
+<rect x="532.84" y="121.60" width="1.64" height="11.90" fill="#8e44ad" opacity="0.80"/>
+<rect x="534.49" y="124.40" width="1.64" height="9.10" fill="#8e44ad" opacity="0.68"/>
+<rect x="536.13" y="121.60" width="1.64" height="11.90" fill="#8e44ad" opacity="0.80"/>
+<rect x="537.77" y="124.40" width="1.64" height="9.10" fill="#8e44ad" opacity="0.68"/>
+<rect x="539.42" y="121.60" width="4.93" height="11.90" fill="#8e44ad" opacity="0.80"/>
+<rect x="544.35" y="124.40" width="1.64" height="9.10" fill="#8e44ad" opacity="0.68"/>
+<rect x="545.99" y="121.60" width="1.64" height="11.90" fill="#8e44ad" opacity="0.80"/>
+<rect x="547.63" y="124.40" width="44.36" height="9.10" fill="#8e44ad" opacity="0.68"/>
+<text x="188.0" y="151.0" font-size="10.8" font-weight="600" fill="#2c4a57" text-anchor="end">Megatron Compute</text><line x1="196.0" y1="156.0" x2="1020.39" y2="156.0" stroke="#e6eff4" stroke-width="0.8"/>
+<rect x="866.40" y="146.90" width="3.29" height="9.10" fill="#1e8259" opacity="0.68"/>
+<rect x="869.69" y="144.10" width="9.86" height="11.90" fill="#1e8259" opacity="0.80"/>
+<rect x="879.55" y="138.50" width="1.64" height="17.50" fill="#1e8259" opacity="0.98"/>
+<rect x="881.19" y="144.10" width="1.64" height="11.90" fill="#1e8259" opacity="0.80"/>
+<rect x="882.83" y="146.90" width="1.64" height="9.10" fill="#1e8259" opacity="0.68"/>
+<rect x="884.47" y="141.30" width="8.22" height="14.70" fill="#1e8259" opacity="0.90"/>
+<rect x="892.69" y="138.50" width="1.64" height="17.50" fill="#1e8259" opacity="0.98"/>
+<rect x="894.33" y="141.30" width="1.64" height="14.70" fill="#1e8259" opacity="0.90"/>
+<rect x="902.55" y="144.10" width="1.64" height="11.90" fill="#1e8259" opacity="0.80"/>
+<rect x="904.19" y="141.30" width="19.72" height="14.70" fill="#1e8259" opacity="0.90"/>
+<rect x="923.91" y="146.90" width="1.64" height="9.10" fill="#1e8259" opacity="0.68"/>
+<text x="188.0" y="173.5" font-size="10.8" font-weight="600" fill="#2c4a57" text-anchor="end">NCCL + Host Sync</text><line x1="196.0" y1="178.5" x2="1020.39" y2="178.5" stroke="#e6eff4" stroke-width="0.8"/>
+<rect x="866.40" y="166.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="868.04" y="161.00" width="1.64" height="17.50" fill="#d9822b" opacity="0.98"/>
+<rect x="869.69" y="163.80" width="4.93" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="874.62" y="166.60" width="3.29" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="877.90" y="163.80" width="1.64" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="879.55" y="172.55" width="1.64" height="5.95" fill="#d9822b" opacity="0.55"/>
+<rect x="881.19" y="166.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="882.83" y="161.00" width="1.64" height="17.50" fill="#d9822b" opacity="0.98"/>
+<rect x="884.47" y="163.80" width="4.93" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="889.40" y="166.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="894.33" y="166.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="895.98" y="161.00" width="8.22" height="17.50" fill="#d9822b" opacity="0.98"/>
+<rect x="904.19" y="163.80" width="4.93" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="909.12" y="166.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="910.76" y="163.80" width="1.64" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="912.41" y="166.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="914.05" y="163.80" width="1.64" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="915.69" y="166.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="917.34" y="163.80" width="1.64" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="918.98" y="166.60" width="6.57" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="927.20" y="169.40" width="1.64" height="9.10" fill="#b8620b" opacity="0.68"/>
+<rect x="932.13" y="169.40" width="3.29" height="9.10" fill="#b8620b" opacity="0.68"/>
+<rect x="935.41" y="166.60" width="4.93" height="11.90" fill="#b8620b" opacity="0.80"/>
+<rect x="940.34" y="163.80" width="1.64" height="14.70" fill="#b8620b" opacity="0.90"/>
+<rect x="941.98" y="166.60" width="3.29" height="11.90" fill="#b8620b" opacity="0.80"/>
+<rect x="945.27" y="163.80" width="3.29" height="14.70" fill="#b8620b" opacity="0.90"/>
+<rect x="948.56" y="166.60" width="3.29" height="11.90" fill="#b8620b" opacity="0.80"/>
+<rect x="951.84" y="163.80" width="1.64" height="14.70" fill="#b8620b" opacity="0.90"/>
+<rect x="953.49" y="166.60" width="4.93" height="11.90" fill="#b8620b" opacity="0.80"/>
+<rect x="958.42" y="163.80" width="8.22" height="14.70" fill="#b8620b" opacity="0.90"/>
+<rect x="966.63" y="161.00" width="3.29" height="17.50" fill="#b8620b" opacity="0.98"/>
+<rect x="969.92" y="163.80" width="3.29" height="14.70" fill="#b8620b" opacity="0.90"/>
+<rect x="973.20" y="161.00" width="4.93" height="17.50" fill="#b8620b" opacity="0.98"/>
+<rect x="978.13" y="163.80" width="9.86" height="14.70" fill="#b8620b" opacity="0.90"/>
+<rect x="987.99" y="166.60" width="1.64" height="11.90" fill="#b8620b" opacity="0.80"/>
+<rect x="989.64" y="163.80" width="6.57" height="14.70" fill="#b8620b" opacity="0.90"/>
+<rect x="996.21" y="166.60" width="1.64" height="11.90" fill="#b8620b" opacity="0.80"/>
+<rect x="997.85" y="163.80" width="6.57" height="14.70" fill="#b8620b" opacity="0.90"/>
+<rect x="1004.42" y="169.40" width="3.29" height="9.10" fill="#b8620b" opacity="0.68"/>
+<rect x="465.47" y="164.96" width="1.64" height="2.04" fill="#c92a2a" opacity="0.55"/>
+<rect x="866.40" y="163.88" width="4.93" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<rect x="872.97" y="163.88" width="1.64" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<rect x="874.62" y="164.96" width="1.64" height="2.04" fill="#c92a2a" opacity="0.55"/>
+<rect x="920.62" y="163.88" width="1.64" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<rect x="928.84" y="161.00" width="3.29" height="6.00" fill="#c92a2a" opacity="0.98"/>
+<rect x="932.13" y="161.96" width="1.64" height="5.04" fill="#c92a2a" opacity="0.90"/>
+<rect x="933.77" y="162.92" width="8.22" height="4.08" fill="#c92a2a" opacity="0.80"/>
+<rect x="941.98" y="161.96" width="1.64" height="5.04" fill="#c92a2a" opacity="0.90"/>
+<rect x="943.63" y="162.92" width="8.22" height="4.08" fill="#c92a2a" opacity="0.80"/>
+<rect x="951.84" y="163.88" width="1.64" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<rect x="953.49" y="162.92" width="1.64" height="4.08" fill="#c92a2a" opacity="0.80"/>
+<rect x="955.13" y="163.88" width="3.29" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<rect x="958.42" y="162.92" width="1.64" height="4.08" fill="#c92a2a" opacity="0.80"/>
+<rect x="960.06" y="163.88" width="9.86" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<rect x="969.92" y="162.92" width="1.64" height="4.08" fill="#c92a2a" opacity="0.80"/>
+<rect x="971.56" y="163.88" width="16.43" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<rect x="987.99" y="162.92" width="1.64" height="4.08" fill="#c92a2a" opacity="0.80"/>
+<rect x="989.64" y="163.88" width="1.64" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<rect x="991.28" y="162.92" width="3.29" height="4.08" fill="#c92a2a" opacity="0.80"/>
+<rect x="994.56" y="163.88" width="1.64" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<rect x="996.21" y="162.92" width="1.64" height="4.08" fill="#c92a2a" opacity="0.80"/>
+<rect x="997.85" y="163.88" width="4.93" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<rect x="1002.78" y="162.92" width="1.64" height="4.08" fill="#c92a2a" opacity="0.80"/>
+<rect x="1004.42" y="163.88" width="1.64" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<rect x="1006.07" y="162.92" width="1.64" height="4.08" fill="#c92a2a" opacity="0.80"/>
+<rect x="1007.71" y="163.88" width="1.64" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<rect x="1012.64" y="164.96" width="1.64" height="2.04" fill="#c92a2a" opacity="0.55"/>
+<line x1="867.27" y1="66.0" x2="867.27" y2="186.0" stroke="#15784e" stroke-width="1.2" stroke-dasharray="3,2"/><line x1="926.03" y1="66.0" x2="926.03" y2="186.0" stroke="#a66300" stroke-width="1.2" stroke-dasharray="3,2"/><text x="870.3" y="76.0" font-size="9.5" fill="#105c3b" font-weight="700">train</text><text x="929.0" y="76.0" font-size="9.5" fill="#7c4900" font-weight="700">UW</text>
+<text x="24" y="201.5" font-size="10.8" fill="#8e44ad" font-weight="600">① 325,996 ASR micro-kernels (4.67 µs avg, 1,319 ms GPU-0) serialize after AR + 247 ms inter-req vocoder; 0.0 ms MoE overlap; 612 ms rank-0 Malloc/Free</text>
+<rect x="14" y="218.0" width="1032" height="166.0" fill="#ffffff" stroke="#d5e2ea" rx="7"/>
+<rect x="196.0" y="242.0" width="643.61" height="120.0" fill="#f7fafc" stroke="#dce7ee" rx="3"/>
+<rect x="654.23" y="242.0" width="97.09" height="120.0" fill="#ebf7f1" opacity="0.65"/>
+<rect x="751.32" y="242.0" width="88.29" height="120.0" fill="#fdf4e3" opacity="0.72"/>
+<rect x="22" y="224.0" width="8" height="13" fill="#b23131" rx="2"/><text x="35" y="235.0" font-size="12.2" font-weight="700" fill="#123d4d">B · b0_grpo_ref_nsys (Stock VoiceClone GRPO · 21.33s Step)</text><text x="1034" y="235.0" font-size="11" fill="#586b7a" text-anchor="end">19.58s nsys window · Online GPU ref codec + 98-bucket UW</text>
+<text x="188.0" y="259.5" font-size="10.8" font-weight="600" fill="#2c4a57" text-anchor="end">Omni AR Engine</text><line x1="196.0" y1="264.5" x2="839.61" y2="264.5" stroke="#e6eff4" stroke-width="0.8"/>
+<rect x="196.00" y="247.00" width="119.95" height="17.50" fill="#1b798e" opacity="0.98"/>
+<rect x="315.95" y="249.80" width="1.64" height="14.70" fill="#1b798e" opacity="0.90"/>
+<rect x="317.59" y="247.00" width="1.64" height="17.50" fill="#1b798e" opacity="0.98"/>
+<rect x="319.24" y="249.80" width="1.64" height="14.70" fill="#1b798e" opacity="0.90"/>
+<rect x="320.88" y="252.60" width="1.64" height="11.90" fill="#1b798e" opacity="0.80"/>
+<rect x="322.52" y="247.00" width="1.64" height="17.50" fill="#1b798e" opacity="0.98"/>
+<rect x="324.16" y="249.80" width="1.64" height="14.70" fill="#1b798e" opacity="0.90"/>
+<rect x="325.81" y="247.00" width="24.65" height="17.50" fill="#1b798e" opacity="0.98"/>
+<rect x="350.45" y="249.80" width="1.64" height="14.70" fill="#1b798e" opacity="0.90"/>
+<rect x="352.10" y="247.00" width="8.22" height="17.50" fill="#1b798e" opacity="0.98"/>
+<rect x="360.31" y="249.80" width="3.29" height="14.70" fill="#1b798e" opacity="0.90"/>
+<rect x="363.60" y="247.00" width="6.57" height="17.50" fill="#1b798e" opacity="0.98"/>
+<rect x="370.17" y="249.80" width="8.22" height="14.70" fill="#1b798e" opacity="0.90"/>
+<rect x="378.39" y="247.00" width="82.16" height="17.50" fill="#1b798e" opacity="0.98"/>
+<rect x="460.55" y="249.80" width="6.57" height="14.70" fill="#1b798e" opacity="0.90"/>
+<rect x="467.12" y="252.60" width="1.64" height="11.90" fill="#1b798e" opacity="0.80"/>
+<rect x="468.76" y="255.40" width="3.29" height="9.10" fill="#1b798e" opacity="0.68"/>
+<rect x="472.05" y="249.80" width="6.57" height="14.70" fill="#1b798e" opacity="0.90"/>
+<rect x="478.62" y="255.40" width="1.64" height="9.10" fill="#1b798e" opacity="0.68"/>
+<rect x="831.89" y="255.40" width="3.29" height="9.10" fill="#4146a6" opacity="0.68"/>
+<rect x="835.18" y="247.00" width="1.64" height="17.50" fill="#4146a6" opacity="0.98"/>
+<rect x="836.82" y="249.80" width="3.29" height="14.70" fill="#4146a6" opacity="0.90"/>
+<text x="188.0" y="282.0" font-size="10.8" font-weight="600" fill="#2c4a57" text-anchor="end">Codec / Vocoder</text><line x1="196.0" y1="287.0" x2="839.61" y2="287.0" stroke="#e6eff4" stroke-width="0.8"/>
+<rect x="196.00" y="275.10" width="3.29" height="11.90" fill="#c93b3b" opacity="0.80"/>
+<rect x="210.79" y="275.10" width="1.64" height="11.90" fill="#c93b3b" opacity="0.80"/>
+<rect x="212.43" y="277.90" width="1.64" height="9.10" fill="#c93b3b" opacity="0.68"/>
+<rect x="288.02" y="277.90" width="1.64" height="9.10" fill="#c93b3b" opacity="0.68"/>
+<rect x="289.66" y="272.30" width="1.64" height="14.70" fill="#c93b3b" opacity="0.90"/>
+<rect x="291.30" y="277.90" width="1.64" height="9.10" fill="#c93b3b" opacity="0.68"/>
+<rect x="314.31" y="275.10" width="1.64" height="11.90" fill="#c93b3b" opacity="0.80"/>
+<rect x="315.95" y="272.30" width="1.64" height="14.70" fill="#c93b3b" opacity="0.90"/>
+<rect x="319.24" y="277.90" width="1.64" height="9.10" fill="#c93b3b" opacity="0.68"/>
+<rect x="320.88" y="272.30" width="1.64" height="14.70" fill="#c93b3b" opacity="0.90"/>
+<rect x="322.52" y="277.90" width="1.64" height="9.10" fill="#c93b3b" opacity="0.68"/>
+<rect x="324.16" y="272.30" width="1.64" height="14.70" fill="#c93b3b" opacity="0.90"/>
+<rect x="465.47" y="275.10" width="1.64" height="11.90" fill="#c93b3b" opacity="0.80"/>
+<rect x="467.12" y="269.50" width="4.93" height="17.50" fill="#c93b3b" opacity="0.98"/>
+<rect x="472.05" y="281.05" width="1.64" height="5.95" fill="#c93b3b" opacity="0.55"/>
+<rect x="480.26" y="275.10" width="1.64" height="11.90" fill="#c93b3b" opacity="0.80"/>
+<rect x="481.91" y="269.50" width="1.64" height="17.50" fill="#c93b3b" opacity="0.98"/>
+<rect x="483.55" y="272.30" width="1.64" height="14.70" fill="#c93b3b" opacity="0.90"/>
+<text x="188.0" y="304.5" font-size="10.8" font-weight="600" fill="#2c4a57" text-anchor="end">Colocated ASR</text><line x1="196.0" y1="309.5" x2="839.61" y2="309.5" stroke="#e6eff4" stroke-width="0.8"/>
+<rect x="485.85" y="294.0" width="166.94" height="14.5" fill="url(#diag-ext)" stroke="#b88a58" stroke-dasharray="3,2" rx="2"/><text x="569.3" y="304.5" font-size="9.6" fill="#6e4b26" text-anchor="middle" font-weight="600">External vLLM ASR (outside nsys session)</text>
+<text x="188.0" y="327.0" font-size="10.8" font-weight="600" fill="#2c4a57" text-anchor="end">Megatron Compute</text><line x1="196.0" y1="332.0" x2="839.61" y2="332.0" stroke="#e6eff4" stroke-width="0.8"/>
+<rect x="652.79" y="322.90" width="1.64" height="9.10" fill="#1e8259" opacity="0.68"/>
+<rect x="656.08" y="322.90" width="6.57" height="9.10" fill="#1e8259" opacity="0.68"/>
+<rect x="662.65" y="320.10" width="8.22" height="11.90" fill="#1e8259" opacity="0.80"/>
+<rect x="670.87" y="314.50" width="1.64" height="17.50" fill="#1e8259" opacity="0.98"/>
+<rect x="672.51" y="320.10" width="8.22" height="11.90" fill="#1e8259" opacity="0.80"/>
+<rect x="680.73" y="317.30" width="1.64" height="14.70" fill="#1e8259" opacity="0.90"/>
+<rect x="682.37" y="320.10" width="1.64" height="11.90" fill="#1e8259" opacity="0.80"/>
+<rect x="684.01" y="326.05" width="1.64" height="5.95" fill="#1e8259" opacity="0.55"/>
+<rect x="685.65" y="317.30" width="8.22" height="14.70" fill="#1e8259" opacity="0.90"/>
+<rect x="693.87" y="314.50" width="1.64" height="17.50" fill="#1e8259" opacity="0.98"/>
+<rect x="695.51" y="317.30" width="1.64" height="14.70" fill="#1e8259" opacity="0.90"/>
+<rect x="697.16" y="322.90" width="3.29" height="9.10" fill="#1e8259" opacity="0.68"/>
+<rect x="700.44" y="317.30" width="24.65" height="14.70" fill="#1e8259" opacity="0.90"/>
+<rect x="725.09" y="314.50" width="4.93" height="17.50" fill="#1e8259" opacity="0.98"/>
+<rect x="730.02" y="317.30" width="19.72" height="14.70" fill="#1e8259" opacity="0.90"/>
+<rect x="749.74" y="326.05" width="1.64" height="5.95" fill="#1e8259" opacity="0.55"/>
+<text x="188.0" y="349.5" font-size="10.8" font-weight="600" fill="#2c4a57" text-anchor="end">NCCL + Host Sync</text><line x1="196.0" y1="354.5" x2="839.61" y2="354.5" stroke="#e6eff4" stroke-width="0.8"/>
+<rect x="657.72" y="345.40" width="1.64" height="9.10" fill="#d9822b" opacity="0.68"/>
+<rect x="659.36" y="339.80" width="1.64" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="661.01" y="337.00" width="1.64" height="17.50" fill="#d9822b" opacity="0.98"/>
+<rect x="662.65" y="339.80" width="8.22" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="672.51" y="339.80" width="8.22" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="680.73" y="342.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="685.65" y="342.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="687.30" y="339.80" width="4.93" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="692.23" y="348.55" width="1.64" height="5.95" fill="#d9822b" opacity="0.55"/>
+<rect x="697.16" y="345.40" width="3.29" height="9.10" fill="#d9822b" opacity="0.68"/>
+<rect x="700.44" y="339.80" width="4.93" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="705.37" y="342.60" width="3.29" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="708.66" y="339.80" width="1.64" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="710.30" y="342.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="711.95" y="339.80" width="4.93" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="716.87" y="345.40" width="1.64" height="9.10" fill="#d9822b" opacity="0.68"/>
+<rect x="718.52" y="339.80" width="6.57" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="728.38" y="342.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="730.02" y="339.80" width="6.57" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="736.59" y="342.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="738.24" y="339.80" width="8.22" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="746.45" y="342.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="748.09" y="345.40" width="1.64" height="9.10" fill="#d9822b" opacity="0.68"/>
+<rect x="749.74" y="348.55" width="1.64" height="5.95" fill="#d9822b" opacity="0.55"/>
+<rect x="753.02" y="348.55" width="1.64" height="5.95" fill="#b8620b" opacity="0.55"/>
+<rect x="756.31" y="348.55" width="1.64" height="5.95" fill="#b8620b" opacity="0.55"/>
+<rect x="757.95" y="345.40" width="3.29" height="9.10" fill="#b8620b" opacity="0.68"/>
+<rect x="761.24" y="342.60" width="3.29" height="11.90" fill="#b8620b" opacity="0.80"/>
+<rect x="764.53" y="339.80" width="11.50" height="14.70" fill="#b8620b" opacity="0.90"/>
+<rect x="776.03" y="342.60" width="1.64" height="11.90" fill="#b8620b" opacity="0.80"/>
+<rect x="777.67" y="339.80" width="3.29" height="14.70" fill="#b8620b" opacity="0.90"/>
+<rect x="780.96" y="337.00" width="6.57" height="17.50" fill="#b8620b" opacity="0.98"/>
+<rect x="787.53" y="339.80" width="1.64" height="14.70" fill="#b8620b" opacity="0.90"/>
+<rect x="789.17" y="337.00" width="1.64" height="17.50" fill="#b8620b" opacity="0.98"/>
+<rect x="790.82" y="339.80" width="1.64" height="14.70" fill="#b8620b" opacity="0.90"/>
+<rect x="792.46" y="337.00" width="3.29" height="17.50" fill="#b8620b" opacity="0.98"/>
+<rect x="795.75" y="339.80" width="6.57" height="14.70" fill="#b8620b" opacity="0.90"/>
+<rect x="802.32" y="342.60" width="1.64" height="11.90" fill="#b8620b" opacity="0.80"/>
+<rect x="803.96" y="339.80" width="4.93" height="14.70" fill="#b8620b" opacity="0.90"/>
+<rect x="808.89" y="342.60" width="1.64" height="11.90" fill="#b8620b" opacity="0.80"/>
+<rect x="810.53" y="345.40" width="4.93" height="9.10" fill="#b8620b" opacity="0.68"/>
+<rect x="815.46" y="339.80" width="9.86" height="14.70" fill="#b8620b" opacity="0.90"/>
+<rect x="825.32" y="342.60" width="1.64" height="11.90" fill="#b8620b" opacity="0.80"/>
+<rect x="467.12" y="338.92" width="1.64" height="4.08" fill="#c92a2a" opacity="0.80"/>
+<rect x="468.76" y="339.88" width="1.64" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<rect x="652.79" y="337.96" width="3.29" height="5.04" fill="#c92a2a" opacity="0.90"/>
+<rect x="656.08" y="338.92" width="1.64" height="4.08" fill="#c92a2a" opacity="0.80"/>
+<rect x="657.72" y="337.96" width="1.64" height="5.04" fill="#c92a2a" opacity="0.90"/>
+<rect x="659.36" y="338.92" width="1.64" height="4.08" fill="#c92a2a" opacity="0.80"/>
+<rect x="661.01" y="339.88" width="1.64" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<rect x="664.29" y="340.96" width="1.64" height="2.04" fill="#c92a2a" opacity="0.55"/>
+<rect x="675.80" y="340.96" width="1.64" height="2.04" fill="#c92a2a" opacity="0.55"/>
+<rect x="716.87" y="340.96" width="1.64" height="2.04" fill="#c92a2a" opacity="0.55"/>
+<rect x="753.02" y="338.92" width="1.64" height="4.08" fill="#c92a2a" opacity="0.80"/>
+<rect x="754.67" y="337.00" width="1.64" height="6.00" fill="#c92a2a" opacity="0.98"/>
+<rect x="756.31" y="337.96" width="3.29" height="5.04" fill="#c92a2a" opacity="0.90"/>
+<rect x="759.60" y="338.92" width="9.86" height="4.08" fill="#c92a2a" opacity="0.80"/>
+<rect x="769.45" y="339.88" width="3.29" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<rect x="772.74" y="338.92" width="1.64" height="4.08" fill="#c92a2a" opacity="0.80"/>
+<rect x="774.38" y="339.88" width="8.22" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<rect x="782.60" y="340.96" width="1.64" height="2.04" fill="#c92a2a" opacity="0.55"/>
+<rect x="784.24" y="339.88" width="11.50" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<rect x="795.75" y="338.92" width="3.29" height="4.08" fill="#c92a2a" opacity="0.80"/>
+<rect x="799.03" y="339.88" width="4.93" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<rect x="803.96" y="340.96" width="1.64" height="2.04" fill="#c92a2a" opacity="0.55"/>
+<rect x="805.60" y="339.88" width="18.07" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<rect x="823.68" y="338.92" width="1.64" height="4.08" fill="#c92a2a" opacity="0.80"/>
+<rect x="825.32" y="339.88" width="1.64" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<rect x="826.96" y="338.92" width="1.64" height="4.08" fill="#c92a2a" opacity="0.80"/>
+<rect x="835.18" y="339.88" width="3.29" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<line x1="654.23" y1="242.0" x2="654.23" y2="362.0" stroke="#15784e" stroke-width="1.2" stroke-dasharray="3,2"/><line x1="751.32" y1="242.0" x2="751.32" y2="362.0" stroke="#a66300" stroke-width="1.2" stroke-dasharray="3,2"/><text x="657.2" y="252.0" font-size="9.5" fill="#105c3b" font-weight="700">train</text><text x="754.3" y="252.0" font-size="9.5" fill="#7c4900" font-weight="700">UW</text>
+<text x="24" y="377.5" font-size="10.8" fill="#b23131" font-weight="600">② 432 ms online Ref Codec (15,728 kernels) contends w/ AR; Learner runs redundant 0.64s compute_log_prob + 0.0% NCCL overlap + 564 ms rank-0 Malloc/Free</text>
+<rect x="14" y="394.0" width="1032" height="166.0" fill="#ffffff" stroke="#d5e2ea" rx="7"/>
+<rect x="196.0" y="418.0" width="447.23" height="120.0" fill="#f7fafc" stroke="#dce7ee" rx="3"/>
+<rect x="499.82" y="418.0" width="84.92" height="120.0" fill="#ebf7f1" opacity="0.65"/>
+<rect x="584.74" y="418.0" width="58.49" height="120.0" fill="#fdf4e3" opacity="0.72"/>
+<rect x="22" y="400.0" width="8" height="13" fill="#a66300" rx="2"/><text x="35" y="411.0" font-size="12.2" font-weight="700" fill="#123d4d">C · opt_t3_seo_grpo_ref (Wave-2 Opt Rollout + Lance Ref + Cached IPC UW)</text><text x="1034" y="411.0" font-size="11" fill="#586b7a" text-anchor="end">13.61s nsys window · MAX_CONNECTIONS=1 (0.0 ms overlap)</text>
+<text x="188.0" y="435.5" font-size="10.8" font-weight="600" fill="#2c4a57" text-anchor="end">Omni AR Engine</text><line x1="196.0" y1="440.5" x2="643.23" y2="440.5" stroke="#e6eff4" stroke-width="0.8"/>
+<rect x="196.00" y="425.80" width="1.64" height="14.70" fill="#1b798e" opacity="0.90"/>
+<rect x="197.64" y="423.00" width="13.15" height="17.50" fill="#1b798e" opacity="0.98"/>
+<rect x="210.79" y="425.80" width="8.22" height="14.70" fill="#1b798e" opacity="0.90"/>
+<rect x="219.00" y="423.00" width="9.86" height="17.50" fill="#1b798e" opacity="0.98"/>
+<rect x="228.86" y="425.80" width="3.29" height="14.70" fill="#1b798e" opacity="0.90"/>
+<rect x="232.15" y="423.00" width="6.57" height="17.50" fill="#1b798e" opacity="0.98"/>
+<rect x="238.72" y="425.80" width="1.64" height="14.70" fill="#1b798e" opacity="0.90"/>
+<rect x="240.36" y="423.00" width="8.22" height="17.50" fill="#1b798e" opacity="0.98"/>
+<rect x="248.58" y="425.80" width="18.07" height="14.70" fill="#1b798e" opacity="0.90"/>
+<rect x="266.65" y="423.00" width="42.72" height="17.50" fill="#1b798e" opacity="0.98"/>
+<rect x="309.38" y="425.80" width="24.65" height="14.70" fill="#1b798e" opacity="0.90"/>
+<rect x="590.35" y="434.55" width="14.79" height="5.95" fill="#4146a6" opacity="0.55"/>
+<rect x="606.78" y="434.55" width="14.79" height="5.95" fill="#4146a6" opacity="0.55"/>
+<rect x="623.22" y="434.55" width="6.57" height="5.95" fill="#4146a6" opacity="0.55"/>
+<rect x="636.36" y="425.80" width="1.64" height="14.70" fill="#4146a6" opacity="0.90"/>
+<rect x="638.00" y="423.00" width="1.64" height="17.50" fill="#4146a6" opacity="0.98"/>
+<rect x="639.65" y="425.80" width="1.64" height="14.70" fill="#4146a6" opacity="0.90"/>
+<rect x="641.29" y="423.00" width="1.64" height="17.50" fill="#4146a6" opacity="0.98"/>
+<rect x="642.93" y="431.40" width="1.64" height="9.10" fill="#4146a6" opacity="0.68"/>
+<text x="188.0" y="458.0" font-size="10.8" font-weight="600" fill="#2c4a57" text-anchor="end">Codec / Vocoder</text><line x1="196.0" y1="463.0" x2="643.23" y2="463.0" stroke="#e6eff4" stroke-width="0.8"/>
+<rect x="335.67" y="453.90" width="1.64" height="9.10" fill="#2a9d8f" opacity="0.68"/>
+<rect x="337.31" y="451.10" width="1.64" height="11.90" fill="#2a9d8f" opacity="0.80"/>
+<rect x="338.95" y="448.30" width="1.64" height="14.70" fill="#2a9d8f" opacity="0.90"/>
+<rect x="340.60" y="451.10" width="1.64" height="11.90" fill="#2a9d8f" opacity="0.80"/>
+<rect x="342.24" y="445.50" width="1.64" height="17.50" fill="#2a9d8f" opacity="0.98"/>
+<rect x="343.88" y="448.30" width="1.64" height="14.70" fill="#2a9d8f" opacity="0.90"/>
+<rect x="345.53" y="445.50" width="4.93" height="17.50" fill="#2a9d8f" opacity="0.98"/>
+<rect x="350.45" y="457.05" width="1.64" height="5.95" fill="#2a9d8f" opacity="0.55"/>
+<text x="188.0" y="480.5" font-size="10.8" font-weight="600" fill="#2c4a57" text-anchor="end">Colocated ASR</text><line x1="196.0" y1="485.5" x2="643.23" y2="485.5" stroke="#e6eff4" stroke-width="0.8"/>
+<rect x="316.93" y="470.0" width="181.40" height="14.5" fill="url(#diag-ext)" stroke="#b88a58" stroke-dasharray="3,2" rx="2"/><text x="407.6" y="480.5" font-size="9.6" fill="#6e4b26" text-anchor="middle" font-weight="600">External vLLM ASR (outside nsys session)</text>
+<text x="188.0" y="503.0" font-size="10.8" font-weight="600" fill="#2c4a57" text-anchor="end">Megatron Compute</text><line x1="196.0" y1="508.0" x2="643.23" y2="508.0" stroke="#e6eff4" stroke-width="0.8"/>
+<rect x="498.34" y="498.90" width="1.64" height="9.10" fill="#1e8259" opacity="0.68"/>
+<rect x="499.98" y="502.05" width="1.64" height="5.95" fill="#1e8259" opacity="0.55"/>
+<rect x="501.62" y="496.10" width="8.22" height="11.90" fill="#1e8259" opacity="0.80"/>
+<rect x="509.84" y="493.30" width="3.29" height="14.70" fill="#1e8259" opacity="0.90"/>
+<rect x="513.13" y="496.10" width="6.57" height="11.90" fill="#1e8259" opacity="0.80"/>
+<rect x="519.70" y="493.30" width="11.50" height="14.70" fill="#1e8259" opacity="0.90"/>
+<rect x="531.20" y="490.50" width="3.29" height="17.50" fill="#1e8259" opacity="0.98"/>
+<rect x="534.49" y="493.30" width="16.43" height="14.70" fill="#1e8259" opacity="0.90"/>
+<rect x="550.92" y="496.10" width="8.22" height="11.90" fill="#1e8259" opacity="0.80"/>
+<rect x="559.13" y="490.50" width="1.64" height="17.50" fill="#1e8259" opacity="0.98"/>
+<rect x="560.78" y="493.30" width="1.64" height="14.70" fill="#1e8259" opacity="0.90"/>
+<rect x="562.42" y="490.50" width="1.64" height="17.50" fill="#1e8259" opacity="0.98"/>
+<rect x="564.06" y="493.30" width="16.43" height="14.70" fill="#1e8259" opacity="0.90"/>
+<rect x="580.49" y="496.10" width="3.29" height="11.90" fill="#1e8259" opacity="0.80"/>
+<text x="188.0" y="525.5" font-size="10.8" font-weight="600" fill="#2c4a57" text-anchor="end">NCCL + Host Sync</text><line x1="196.0" y1="530.5" x2="643.23" y2="530.5" stroke="#e6eff4" stroke-width="0.8"/>
+<rect x="499.98" y="513.00" width="4.93" height="17.50" fill="#d9822b" opacity="0.98"/>
+<rect x="504.91" y="518.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="506.55" y="515.80" width="3.29" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="509.84" y="518.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="511.48" y="521.40" width="1.64" height="9.10" fill="#d9822b" opacity="0.68"/>
+<rect x="513.13" y="518.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="514.77" y="515.80" width="1.64" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="516.41" y="518.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="518.05" y="515.80" width="3.29" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="522.98" y="518.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="524.63" y="515.80" width="3.29" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="527.91" y="518.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="529.56" y="521.40" width="1.64" height="9.10" fill="#d9822b" opacity="0.68"/>
+<rect x="532.84" y="521.40" width="1.64" height="9.10" fill="#d9822b" opacity="0.68"/>
+<rect x="534.49" y="515.80" width="1.64" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="536.13" y="518.60" width="3.29" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="539.42" y="515.80" width="3.29" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="542.70" y="518.60" width="4.93" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="547.63" y="515.80" width="1.64" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="549.27" y="518.60" width="3.29" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="552.56" y="515.80" width="6.57" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="559.13" y="518.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="562.42" y="521.40" width="1.64" height="9.10" fill="#d9822b" opacity="0.68"/>
+<rect x="564.06" y="518.60" width="9.86" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="573.92" y="515.80" width="1.64" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="575.56" y="518.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="577.21" y="515.80" width="1.64" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="578.85" y="518.60" width="3.29" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="582.14" y="521.40" width="1.64" height="9.10" fill="#d9822b" opacity="0.68"/>
+<rect x="587.07" y="518.60" width="1.64" height="11.90" fill="#b8620b" opacity="0.80"/>
+<rect x="588.71" y="513.00" width="6.57" height="17.50" fill="#b8620b" opacity="0.98"/>
+<rect x="595.28" y="515.80" width="1.64" height="14.70" fill="#b8620b" opacity="0.90"/>
+<rect x="596.93" y="513.00" width="13.15" height="17.50" fill="#b8620b" opacity="0.98"/>
+<rect x="610.07" y="515.80" width="4.93" height="14.70" fill="#b8620b" opacity="0.90"/>
+<rect x="615.00" y="518.60" width="1.64" height="11.90" fill="#b8620b" opacity="0.80"/>
+<rect x="616.64" y="515.80" width="1.64" height="14.70" fill="#b8620b" opacity="0.90"/>
+<rect x="618.29" y="513.00" width="9.86" height="17.50" fill="#b8620b" opacity="0.98"/>
+<rect x="628.15" y="515.80" width="1.64" height="14.70" fill="#b8620b" opacity="0.90"/>
+<rect x="629.79" y="514.92" width="1.64" height="4.08" fill="#c92a2a" opacity="0.80"/>
+<rect x="639.65" y="515.88" width="3.29" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<line x1="499.82" y1="418.0" x2="499.82" y2="538.0" stroke="#15784e" stroke-width="1.2" stroke-dasharray="3,2"/><line x1="584.74" y1="418.0" x2="584.74" y2="538.0" stroke="#a66300" stroke-width="1.2" stroke-dasharray="3,2"/><text x="502.8" y="428.0" font-size="9.5" fill="#105c3b" font-weight="700">train</text><text x="587.7" y="428.0" font-size="9.5" fill="#7c4900" font-weight="700">UW</text>
+<text x="24" y="553.5" font-size="10.8" fill="#a66300" font-weight="600">③ 0.0 ms Ref Codec (Lance precomputed) + 0.0 ms mid-AR vocoder → clean 283 ms 16kHz /vocode_batch burst + 1.12s 50-bucket IPC (28 ms Malloc/Free)</text>
+<rect x="14" y="570.0" width="1032" height="166.0" fill="#ffffff" stroke="#d5e2ea" rx="7"/>
+<rect x="196.0" y="594.0" width="438.09" height="120.0" fill="#f7fafc" stroke="#dce7ee" rx="3"/>
+<rect x="504.83" y="594.0" width="66.33" height="120.0" fill="#ebf7f1" opacity="0.65"/>
+<rect x="571.16" y="594.0" width="62.93" height="120.0" fill="#fdf4e3" opacity="0.72"/>
+<rect x="22" y="576.0" width="8" height="13" fill="#15784e" rx="2"/><text x="35" y="587.0" font-size="12.2" font-weight="700" fill="#123d4d">D · opt_t_all_grpo_ref (Full 8×H200 Colocated Stack · 16.45s Step [-22.9%])</text><text x="1034" y="587.0" font-size="11" fill="#586b7a" text-anchor="end">13.33s nsys window · Single-Pass Scoring + MAX_CONNECTIONS=8</text>
+<text x="188.0" y="611.5" font-size="10.8" font-weight="600" fill="#2c4a57" text-anchor="end">Omni AR Engine</text><line x1="196.0" y1="616.5" x2="634.09" y2="616.5" stroke="#e6eff4" stroke-width="0.8"/>
+<rect x="196.00" y="604.60" width="1.64" height="11.90" fill="#1b798e" opacity="0.80"/>
+<rect x="575.56" y="610.55" width="8.22" height="5.95" fill="#4146a6" opacity="0.55"/>
+<rect x="587.07" y="610.55" width="6.57" height="5.95" fill="#4146a6" opacity="0.55"/>
+<rect x="595.28" y="610.55" width="13.15" height="5.95" fill="#4146a6" opacity="0.55"/>
+<rect x="610.07" y="610.55" width="8.22" height="5.95" fill="#4146a6" opacity="0.55"/>
+<rect x="623.22" y="604.60" width="3.29" height="11.90" fill="#4146a6" opacity="0.80"/>
+<rect x="626.50" y="601.80" width="3.29" height="14.70" fill="#4146a6" opacity="0.90"/>
+<rect x="629.79" y="599.00" width="3.29" height="17.50" fill="#4146a6" opacity="0.98"/>
+<rect x="633.07" y="601.80" width="1.64" height="14.70" fill="#4146a6" opacity="0.90"/>
+<text x="188.0" y="634.0" font-size="10.8" font-weight="600" fill="#2c4a57" text-anchor="end">Codec / Vocoder</text><line x1="196.0" y1="639.0" x2="634.09" y2="639.0" stroke="#e6eff4" stroke-width="0.8"/>
+<rect x="197.64" y="629.90" width="11.50" height="9.10" fill="#2a9d8f" opacity="0.68"/>
+<rect x="209.15" y="627.10" width="1.64" height="11.90" fill="#2a9d8f" opacity="0.80"/>
+<rect x="210.79" y="629.90" width="1.64" height="9.10" fill="#2a9d8f" opacity="0.68"/>
+<rect x="212.43" y="627.10" width="6.57" height="11.90" fill="#2a9d8f" opacity="0.80"/>
+<rect x="219.00" y="624.30" width="1.64" height="14.70" fill="#2a9d8f" opacity="0.90"/>
+<rect x="220.65" y="629.90" width="1.64" height="9.10" fill="#2a9d8f" opacity="0.68"/>
+<rect x="222.29" y="621.50" width="1.64" height="17.50" fill="#2a9d8f" opacity="0.98"/>
+<rect x="223.93" y="627.10" width="1.64" height="11.90" fill="#2a9d8f" opacity="0.80"/>
+<rect x="225.58" y="624.30" width="1.64" height="14.70" fill="#2a9d8f" opacity="0.90"/>
+<rect x="227.22" y="627.10" width="1.64" height="11.90" fill="#2a9d8f" opacity="0.80"/>
+<rect x="228.86" y="621.50" width="1.64" height="17.50" fill="#2a9d8f" opacity="0.98"/>
+<rect x="230.51" y="627.10" width="1.64" height="11.90" fill="#2a9d8f" opacity="0.80"/>
+<rect x="232.15" y="624.30" width="4.93" height="14.70" fill="#2a9d8f" opacity="0.90"/>
+<rect x="237.08" y="621.50" width="1.64" height="17.50" fill="#2a9d8f" opacity="0.98"/>
+<rect x="238.72" y="627.10" width="1.64" height="11.90" fill="#2a9d8f" opacity="0.80"/>
+<rect x="240.36" y="624.30" width="1.64" height="14.70" fill="#2a9d8f" opacity="0.90"/>
+<rect x="242.01" y="621.50" width="1.64" height="17.50" fill="#2a9d8f" opacity="0.98"/>
+<rect x="243.65" y="624.30" width="1.64" height="14.70" fill="#2a9d8f" opacity="0.90"/>
+<rect x="245.29" y="627.10" width="1.64" height="11.90" fill="#2a9d8f" opacity="0.80"/>
+<rect x="246.94" y="621.50" width="1.64" height="17.50" fill="#2a9d8f" opacity="0.98"/>
+<rect x="248.58" y="633.05" width="1.64" height="5.95" fill="#2a9d8f" opacity="0.55"/>
+<text x="188.0" y="656.5" font-size="10.8" font-weight="600" fill="#2c4a57" text-anchor="end">Colocated ASR</text><line x1="196.0" y1="661.5" x2="634.09" y2="661.5" stroke="#e6eff4" stroke-width="0.8"/>
+<rect x="253.51" y="646.0" width="249.76" height="14.5" fill="url(#diag-ext)" stroke="#b88a58" stroke-dasharray="3,2" rx="2"/><text x="378.4" y="656.5" font-size="9.6" fill="#6e4b26" text-anchor="middle" font-weight="600">External vLLM ASR (outside nsys session)</text>
+<text x="188.0" y="679.0" font-size="10.8" font-weight="600" fill="#2c4a57" text-anchor="end">Megatron Compute</text><line x1="196.0" y1="684.0" x2="634.09" y2="684.0" stroke="#e6eff4" stroke-width="0.8"/>
+<rect x="501.62" y="678.05" width="1.64" height="5.95" fill="#1e8259" opacity="0.55"/>
+<rect x="503.27" y="674.90" width="1.64" height="9.10" fill="#1e8259" opacity="0.68"/>
+<rect x="504.91" y="672.10" width="8.22" height="11.90" fill="#1e8259" opacity="0.80"/>
+<rect x="513.13" y="669.30" width="3.29" height="14.70" fill="#1e8259" opacity="0.90"/>
+<rect x="516.41" y="666.50" width="1.64" height="17.50" fill="#1e8259" opacity="0.98"/>
+<rect x="518.05" y="669.30" width="18.07" height="14.70" fill="#1e8259" opacity="0.90"/>
+<rect x="536.13" y="672.10" width="8.22" height="11.90" fill="#1e8259" opacity="0.80"/>
+<rect x="544.35" y="669.30" width="3.29" height="14.70" fill="#1e8259" opacity="0.90"/>
+<rect x="547.63" y="666.50" width="1.64" height="17.50" fill="#1e8259" opacity="0.98"/>
+<rect x="549.27" y="669.30" width="18.07" height="14.70" fill="#1e8259" opacity="0.90"/>
+<rect x="567.35" y="672.10" width="1.64" height="11.90" fill="#1e8259" opacity="0.80"/>
+<rect x="568.99" y="674.90" width="1.64" height="9.10" fill="#1e8259" opacity="0.68"/>
+<text x="188.0" y="701.5" font-size="10.8" font-weight="600" fill="#2c4a57" text-anchor="end">NCCL + Host Sync</text><line x1="196.0" y1="706.5" x2="634.09" y2="706.5" stroke="#e6eff4" stroke-width="0.8"/>
+<rect x="504.91" y="694.60" width="3.29" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="508.20" y="691.80" width="1.64" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="509.84" y="694.60" width="4.93" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="518.05" y="694.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="519.70" y="691.80" width="9.86" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="529.56" y="694.60" width="8.22" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="537.77" y="691.80" width="6.57" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="544.35" y="694.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="547.63" y="697.40" width="1.64" height="9.10" fill="#d9822b" opacity="0.68"/>
+<rect x="549.27" y="694.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="550.92" y="691.80" width="1.64" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="552.56" y="694.60" width="3.29" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="555.85" y="691.80" width="1.64" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="557.49" y="694.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="559.13" y="691.80" width="3.29" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="562.42" y="694.60" width="3.29" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="565.71" y="691.80" width="1.64" height="14.70" fill="#d9822b" opacity="0.90"/>
+<rect x="567.35" y="697.40" width="1.64" height="9.10" fill="#d9822b" opacity="0.68"/>
+<rect x="568.99" y="694.60" width="1.64" height="11.90" fill="#d9822b" opacity="0.80"/>
+<rect x="572.28" y="697.40" width="1.64" height="9.10" fill="#b8620b" opacity="0.68"/>
+<rect x="573.92" y="694.60" width="1.64" height="11.90" fill="#b8620b" opacity="0.80"/>
+<rect x="575.56" y="691.80" width="3.29" height="14.70" fill="#b8620b" opacity="0.90"/>
+<rect x="578.85" y="689.00" width="37.79" height="17.50" fill="#b8620b" opacity="0.98"/>
+<rect x="616.64" y="694.60" width="1.64" height="11.90" fill="#b8620b" opacity="0.80"/>
+<rect x="219.00" y="692.96" width="1.64" height="2.04" fill="#c92a2a" opacity="0.55"/>
+<rect x="251.87" y="690.92" width="1.64" height="4.08" fill="#c92a2a" opacity="0.80"/>
+<rect x="253.51" y="689.96" width="1.64" height="5.04" fill="#c92a2a" opacity="0.90"/>
+<rect x="616.64" y="690.92" width="1.64" height="4.08" fill="#c92a2a" opacity="0.80"/>
+<rect x="623.22" y="691.88" width="1.64" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<rect x="624.86" y="689.96" width="1.64" height="5.04" fill="#c92a2a" opacity="0.90"/>
+<rect x="626.50" y="691.88" width="1.64" height="3.12" fill="#c92a2a" opacity="0.68"/>
+<rect x="628.15" y="690.92" width="1.64" height="4.08" fill="#c92a2a" opacity="0.80"/>
+<line x1="504.83" y1="594.0" x2="504.83" y2="714.0" stroke="#15784e" stroke-width="1.2" stroke-dasharray="3,2"/><line x1="571.16" y1="594.0" x2="571.16" y2="714.0" stroke="#a66300" stroke-width="1.2" stroke-dasharray="3,2"/><text x="507.8" y="604.0" font-size="9.5" fill="#105c3b" font-weight="700">train</text><text x="574.2" y="604.0" font-size="9.5" fill="#7c4900" font-weight="700">UW</text>
+<text x="24" y="729.5" font-size="10.8" fill="#15784e" font-weight="600">④ compute_log_prob eliminated (0.00s); async_train compressed 2.95s → 2.02s (-32%), NCCL -33% w/ 4.90 ms overlap, cudaEventSync 4,050 → 142 ms (-96.5%)!</text>
+<line x1="196.0" y1="730" x2="1034.0" y2="730" stroke="#9db2bf" stroke-width="1.2"/>
+<g font-size="11" fill="#4a5f6d" text-anchor="middle">
+  <text x="196.00" y="746">0s</text>
+  <text x="261.73" y="746">2s</text>
+  <text x="327.45" y="746">4s</text>
+  <text x="393.18" y="746">6s</text>
+  <text x="458.90" y="746">8s</text>
+  <text x="524.63" y="746">10s</text>
+  <text x="590.35" y="746">12s</text>
+  <text x="656.08" y="746">14s</text>
+  <text x="721.80" y="746">16s</text>
+  <text x="787.53" y="746">18s</text>
+  <text x="853.25" y="746">20s</text>
+  <text x="918.98" y="746">22s</text>
+  <text x="984.71" y="746">24s</text>
+  <text x="615.0" y="764" font-size="11.2" fill="#324a59" font-weight="600" text-anchor="middle">Trace-Relative Elapsed Time Within Captured Step (s) — Direct Physical GPU-0 CUPTI Activity (50 ms Union Duty-Cycle Bins)</text>
+</g></svg>
