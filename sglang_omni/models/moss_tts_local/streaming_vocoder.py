@@ -791,6 +791,136 @@ class MossTTSLocalStreamingVocoderScheduler(
     def vocode(self, payload: StagePayload) -> StagePayload:
         return self.vocode_batch([payload])[0]
 
+    def _get_gpu_resampler(self, target_sr: int, device: torch.device):
+        cache = getattr(self, "_gpu_resamplers", None)
+        if cache is None:
+            cache = self._gpu_resamplers = {}
+        key = (int(self.sample_rate), int(target_sr), str(device))
+        resampler = cache.get(key)
+        if resampler is None:
+            import torchaudio
+
+            resampler = torchaudio.transforms.Resample(
+                orig_freq=int(self.sample_rate),
+                new_freq=int(target_sr),
+                dtype=torch.float32,
+            ).to(device)
+            cache[key] = resampler
+        return resampler
+
+    def admin(
+        self, action: str, payload: dict[str, object] | None = None
+    ) -> dict[str, object]:
+        payload = payload or {}
+        if action == "model_info":
+            return {"success": True, "message": "ok", "data": {"sample_rate": self.sample_rate, "n_vq": self.n_vq}}
+        if action != "vocode_batch":
+            return {
+                "success": True,
+                "message": f"unsupported admin action: {action}",
+                "data": {"skipped": True, "unsupported": True},
+            }
+        import base64
+        import io
+        import os
+        import wave
+        from pathlib import Path
+
+        import numpy as np
+
+        items = list(payload.get("items") or [])
+        if not items:
+            return {"success": True, "message": "empty vocode_batch", "data": {"results": []}}
+        target_sr = int(payload.get("target_sample_rate") or self.sample_rate)
+        mono = bool(payload.get("mono", False))
+        batch_size = max(int(payload.get("max_batch_size") or self.max_batch_size or 16), 1)
+
+        indexed: list[tuple[int, int, dict[str, object], torch.Tensor]] = []
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                raise ValueError("vocode_batch item must be an object")
+            frames = int(item["frames"])
+            channels = int(item["channels"])
+            raw = base64.b64decode(str(item["codes_b64"]), validate=True)
+            codes = torch.frombuffer(bytearray(raw), dtype=torch.int16).to(torch.long).reshape(frames, channels)
+            indexed.append((frames, idx, item, codes[:, : self.n_vq]))
+
+        # Length-sort across the entire batch to minimize right-padding inside decode_codes_batch
+        indexed.sort(key=lambda entry: entry[0])
+        device = next(self.codec.parameters()).device
+        decoded_sorted = decode_codes_batch(
+            [entry[3] for entry in indexed],
+            quantizer_decode=self.quantizer_decode,
+            decoder=self.nonstream_decoder,
+            device=device,
+            compute_dtype=self.compute_dtype,
+            max_batch_size=batch_size,
+            interleaved_channels=self.interleaved_channels,
+        )
+
+        resampler = (
+            self._get_gpu_resampler(target_sr, device)
+            if target_sr != self.sample_rate
+            else None
+        )
+        out_records: list[dict[str, object] | None] = [None] * len(items)
+        for (_frames, orig_idx, item, _codes), wav in zip(indexed, decoded_sorted, strict=True):
+            t = wav.detach()
+            if resampler is not None:
+                t = t.to(device=device, dtype=torch.float32, non_blocking=True)
+                if mono and t.ndim == 2 and t.shape[0] > 1:
+                    t = t.mean(dim=0, keepdim=True)
+                t = resampler(t)
+                if mono and t.ndim == 2:
+                    t = t.squeeze(0)
+            else:
+                t = t.to(dtype=torch.float32)
+                if mono and t.ndim == 2 and t.shape[0] > 1:
+                    t = t.mean(dim=0)
+
+            if t.ndim == 2:
+                n_channels, n_samples = int(t.shape[0]), int(t.shape[1])
+                pcm_t = torch.clamp(t.transpose(0, 1).contiguous() * 32767.0, -32768.0, 32767.0).round().to(torch.int16)
+            else:
+                n_channels, n_samples = 1, int(t.shape[0])
+                pcm_t = torch.clamp(t.contiguous() * 32767.0, -32768.0, 32767.0).round().to(torch.int16)
+
+            pcm_bytes = np.ascontiguousarray(pcm_t.cpu().numpy()).tobytes()
+            out_path_str = item.get("out_path")
+            written = False
+            wav_b64 = None
+            if isinstance(out_path_str, str) and out_path_str:
+                out_p = Path(out_path_str)
+                if out_p.parent.is_dir():
+                    tmp_p = out_p.with_suffix(f".{os.getpid()}.tmp")
+                    with wave.open(str(tmp_p), "wb") as wf:
+                        wf.setnchannels(n_channels)
+                        wf.setsampwidth(2)
+                        wf.setframerate(target_sr)
+                        wf.writeframes(pcm_bytes)
+                    tmp_p.replace(out_p)
+                    written = True
+            if not written:
+                buf = io.BytesIO()
+                with wave.open(buf, "wb") as wf:
+                    wf.setnchannels(n_channels)
+                    wf.setsampwidth(2)
+                    wf.setframerate(target_sr)
+                    wf.writeframes(pcm_bytes)
+                wav_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            out_records[orig_idx] = {
+                "written": written,
+                "sample_rate": target_sr,
+                "channels": n_channels,
+                "nframes": n_samples,
+                "duration": n_samples / float(target_sr),
+                "wav_b64": wav_b64,
+            }
+        del decoded_sorted
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return {"success": True, "message": "vocoded", "data": {"results": out_records}}
+
 
 __all__ = ["MossTTSLocalStreamingVocoderScheduler"]
 

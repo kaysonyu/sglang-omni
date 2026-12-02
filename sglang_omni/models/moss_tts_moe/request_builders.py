@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import math
 import time
 from collections.abc import Mapping
@@ -156,6 +157,21 @@ def resolve_prism_audio(
         )
     else:
         pass
+    codes_b64 = reference.get("vq_codes_b64")
+    if isinstance(codes_b64, str) and codes_b64:
+        shape = reference.get("vq_codes_shape")
+        if (
+            not isinstance(shape, (list, tuple))
+            or len(shape) != 2
+            or any(type(dim) is not int or dim < 1 for dim in shape)
+        ):
+            raise ValueError("Invalid MOSS-TTS MoE input: vq_codes_b64 requires [frames, n_vq] vq_codes_shape")
+        raw = base64.b64decode(codes_b64, validate=True)
+        tensor = torch.frombuffer(bytearray(raw), dtype=torch.int16).to(torch.long).reshape(int(shape[0]), int(shape[1]))
+        try:
+            return processor._validate_input_audio_codes(tensor)  # noqa: leading-underscore - checkpoint processor API
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f"Invalid MOSS-TTS MoE input: {exc}") from exc
     codes = reference.get("vq_codes")
     if codes is not None:
         try:

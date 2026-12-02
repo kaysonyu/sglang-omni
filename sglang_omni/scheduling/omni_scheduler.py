@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import queue as _queue_mod
 import threading
 import time
@@ -138,6 +139,28 @@ from sglang_omni.serve.openai_errors import is_bad_request_error
 from sglang_omni.utils.process import terminate_gpu_worker
 
 logger = logging.getLogger(__name__)
+
+
+class _BoundedMinFreeSlotsDelayer:
+    """Hold single-slot mid-decode prefills until enough slots free up or max_delay_steps elapses."""
+
+    def __init__(self, min_free_slots: int, max_delay_steps: int = 20) -> None:
+        self.min_free_slots = max(int(min_free_slots), 2)
+        self.max_delay_steps = max(int(max_delay_steps), 1)
+        self._delayed_steps = 0
+
+    def should_delay(self, *, running_bs: int, num_allocatable_reqs: int) -> bool:
+        if running_bs <= 0 or num_allocatable_reqs <= 0:
+            self._delayed_steps = 0
+            return False
+        if num_allocatable_reqs >= self.min_free_slots:
+            self._delayed_steps = 0
+            return False
+        if self._delayed_steps >= self.max_delay_steps:
+            self._delayed_steps = 0
+            return False
+        self._delayed_steps += 1
+        return True
 
 
 class RequiredAdminActionResult(TypedDict):
@@ -616,7 +639,13 @@ class OmniScheduler(Generic[RequestDataT]):
             self.full_tokens_per_layer = None
             self.swa_tokens_per_layer = None
             self.sliding_window_size = None
-        self.min_free_slots_delayer = None
+        _min_free_slots = int(os.environ.get("OMNI_MIN_FREE_SLOTS_FOR_PREFILL", "0") or 0)
+        _max_delay_steps = int(os.environ.get("OMNI_FREE_SLOT_MAX_DELAY_STEPS", "20") or 20)
+        self.min_free_slots_delayer = (
+            _BoundedMinFreeSlotsDelayer(_min_free_slots, _max_delay_steps)
+            if _min_free_slots > 1
+            else None
+        )
         self.enable_fpm = False
         self.enable_skip_finishing_decode = False
 

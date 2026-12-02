@@ -110,6 +110,7 @@ from sglang_omni.serve.protocol import (
     RolloutSamplingParams,
     SpeechBatchResponse,
     SpeechStreamOutcome,
+    StageAdminRequest,
     UpdateWeightFromDiskRequest,
     UpdateWeightsFromDistributedRequest,
     UpdateWeightsFromTensorRequest,
@@ -928,6 +929,18 @@ def register_admin(app: FastAPI, admin_api_key: str | None = None) -> None:
                 payload,
                 stages=req.stages,
                 timeout_s=timeout_or_default(req.timeout_s, 120.0),
+            )
+        )
+
+    @app.post("/stage_admin", dependencies=[Depends(_auth)])
+    async def stage_admin_post(req: StageAdminRequest) -> JSONResponse:
+        client: Client = app.state.client
+        return admin_response(
+            await client.admin(
+                req.action,
+                dict(req.payload),
+                stages=req.stages,
+                timeout_s=timeout_or_default(req.timeout_s, 300.0),
             )
         )
 

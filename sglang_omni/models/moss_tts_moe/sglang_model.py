@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import os
 import re
 import weakref
 from collections.abc import Iterable
@@ -736,7 +737,10 @@ class MossTTSMoESGLangModel(nn.Module):
         else:
             raise ValueError(f"Unsupported FP8 shard {shard!r} for {target}")
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+    def _ensure_weight_lookup_cache(self):
+        cache = getattr(self, "_weight_lookup_cache", None)
+        if cache is not None:
+            return cache
         params = dict(self.named_parameters())
         online_quant = self.quant_config is not None and not getattr(
             self.quant_config, "is_checkpoint_fp8_serialized", False
@@ -767,6 +771,14 @@ class MossTTSMoESGLangModel(nn.Module):
                     )
             else:
                 mapping[name] = (name, None)
+        expert_submodules: dict[str, object] = {}
+        cache = (params, mapping, expert_submodules)
+        if os.environ.get("OMNI_CACHE_WEIGHT_LOOKUP", "0") == "1":
+            self._weight_lookup_cache = cache
+        return cache
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        params, mapping, expert_submodules = self._ensure_weight_lookup_cache()
         seen = set()
         loaded_parameters = set()
         for name, weight in weights:
@@ -781,7 +793,10 @@ class MossTTSMoESGLangModel(nn.Module):
                 if target not in params:
                     raise ValueError(f"Unexpected expert checkpoint tensor: {name}")
                 param = params[target]
-                experts = self.get_submodule(prefix)
+                experts = expert_submodules.get(prefix)
+                if experts is None:
+                    experts = self.get_submodule(prefix)
+                    expert_submodules[prefix] = experts
                 if (
                     self._initial_weights_loaded
                     and param.dtype == torch.float8_e4m3fn
@@ -884,6 +899,9 @@ class MossTTSMoESGLangModel(nn.Module):
             seen.add(name)
             loaded_parameters.add(target)
         if not self._initial_weights_loaded:
+            online_quant = self.quant_config is not None and not getattr(
+                self.quant_config, "is_checkpoint_fp8_serialized", False
+            )
             expected_params = {
                 name
                 for name in params

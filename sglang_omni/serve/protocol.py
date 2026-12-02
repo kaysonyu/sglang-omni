@@ -466,6 +466,8 @@ class SpeechReference(BaseModel):
     media_type: str | None = None
     text: str | None = None
     vq_codes: list[list[int]] | list[int] | None = None
+    vq_codes_b64: str | None = None
+    vq_codes_shape: list[int] | None = None
     speaker_embedding: list[float] | None = None
 
 
@@ -801,6 +803,11 @@ class AdminRequestBase(BaseModel):
 
     stages: list[str] | None = None
     timeout_s: float | None = None
+
+
+class StageAdminRequest(AdminRequestBase):
+    action: str
+    payload: dict[str, object] = Field(default_factory=dict)
 
 
 class PauseGenerationRequest(AdminRequestBase):

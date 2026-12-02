@@ -86,6 +86,11 @@ class MossTTSMoEPipelineConfig(PipelineConfig):
     vocoder_cuda_graph: bool | None = True
     codec_model_path: str = "OpenMOSS-Team/MOSS-Audio-Tokenizer-v2"
     gpu_codes_handoff: bool = True
+    skip_vocoder: bool = False
+    skip_reference_encoder: bool = False
+    ref_audio_cache_max_items: int = 8192
+    ref_audio_cache_max_bytes: int = 64 * 1024 * 1024
+    vocoder_max_batch_size: int = 8
     endpoints: EndpointsConfig = Field(
         default_factory=lambda: (
             EndpointsConfig(base_path="/dev/shm/sglang_omni")
@@ -114,6 +119,8 @@ class MossTTSMoEPipelineConfig(PipelineConfig):
                 "codec_model_path": self.codec_model_path,
                 "vocoder_cuda_graph": self.vocoder_cuda_graph,
                 "gpu_codes_handoff": self.use_gpu_codes_handoff(),
+                "skip_vocoder": self.skip_vocoder,
+                "max_batch_size": self.vocoder_max_batch_size,
             }
         elif stage_name == "tts_engine":
             vocoder_factory = self.stage_named("vocoder").factory
@@ -132,12 +139,19 @@ class MossTTSMoEPipelineConfig(PipelineConfig):
         else:
             pass
         if stage_name == "preprocessing":
-            return {"codec_model_path": self.codec_model_path}
+            return {
+                "codec_model_path": self.codec_model_path,
+                "skip_reference_encoder": self.skip_reference_encoder,
+                "ref_audio_cache_max_items": self.ref_audio_cache_max_items,
+                "ref_audio_cache_max_bytes": self.ref_audio_cache_max_bytes,
+            }
         else:
             pass
         return {}
 
     def use_gpu_codes_handoff(self) -> bool:
+        if self.skip_vocoder:
+            return False
         placement = self.gpu_placement
         engine_devices = placement.get("tts_engine")
         leader_device = (

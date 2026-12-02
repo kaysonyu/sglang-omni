@@ -42,6 +42,8 @@ def create_preprocessing_executor(
     gpu_id: int | None = None,
     max_concurrency: int = 16,
     ref_audio_cache_max_items: int = 8192,
+    ref_audio_cache_max_bytes: int = 64 * 1024 * 1024,
+    skip_reference_encoder: bool = False,
 ) -> SimpleScheduler:
     device = str(resolve_concrete_device(device, gpu_id))
     with moss_transformers_processor_compat():
@@ -57,30 +59,31 @@ def create_preprocessing_executor(
             audio_tokenizer=None,
             model_config=config,
         )
-    encoder = load_moss_audio_encoder(
-        codec_model_path,
-        device=device,
-        compute_dtype=torch.bfloat16,
-        attention_backend="auto",
-        should_normalize_loudness=False,
-    )
-    encoder.enable_fused_encoder_norms()
-    reference = MossReferenceEncoder(
-        encoder,
-        codec_model_path=codec_model_path,
-        n_vq=config.n_vq,
-        max_items=ref_audio_cache_max_items,
-        max_batch_size=8,
-        max_batch_wait_ms=4,
-        cache_enabled=True,
-        max_bytes=64 * 1024 * 1024,
-    )
-
-    try:
-        warm_reference_encoder(reference)
-    except BaseException:
-        reference.close()
-        raise
+    reference: MossReferenceEncoder | None = None
+    if not skip_reference_encoder:
+        encoder = load_moss_audio_encoder(
+            codec_model_path,
+            device=device,
+            compute_dtype=torch.bfloat16,
+            attention_backend="auto",
+            should_normalize_loudness=False,
+        )
+        encoder.enable_fused_encoder_norms()
+        reference = MossReferenceEncoder(
+            encoder,
+            codec_model_path=codec_model_path,
+            n_vq=config.n_vq,
+            max_items=int(ref_audio_cache_max_items),
+            max_batch_size=8,
+            max_batch_wait_ms=4,
+            cache_enabled=True,
+            max_bytes=int(ref_audio_cache_max_bytes),
+        )
+        try:
+            warm_reference_encoder(reference)
+        except BaseException:
+            reference.close()
+            raise
 
     def notify_prefill_intent(request_id: str) -> None:
         scheduler.outbox.put(
@@ -97,8 +100,26 @@ def create_preprocessing_executor(
             notify_prefill_intent=notify_prefill_intent,
         ),
         max_concurrency=max_concurrency,
-        shutdown_callback=reference.close,
+        shutdown_callback=reference.close if reference is not None else None,
     )
+
+    def _preprocessing_admin(action: str, payload: dict[str, object] | None = None) -> dict[str, object]:
+        payload = payload or {}
+        if action == "prefetch_references":
+            if reference is None:
+                return {"success": True, "message": "reference_encoder skipped", "data": {"encoded": 0}}
+            paths = [p for p in (payload.get("paths") or []) if isinstance(p, str) and p.strip()]
+            if not paths:
+                return {"success": True, "message": "empty paths", "data": {"encoded": 0}}
+            from concurrent.futures import ThreadPoolExecutor
+
+            workers = min(max(int(payload.get("workers", 8) or 8), 1), 16)
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ref-prefetch") as pool:
+                list(pool.map(reference.encode, dict.fromkeys(paths)))
+            return {"success": True, "message": "prefetched", "data": {"encoded": len(set(paths))}}
+        return {"success": True, "message": f"unsupported action: {action}", "data": {"skipped": True, "unsupported": True}}
+
+    scheduler.admin = _preprocessing_admin  # type: ignore[attr-defined]
     return scheduler
 
 
@@ -182,7 +203,29 @@ def create_vocoder_executor(
     vocoder_cuda_graph_min_free_gb: float = 3.0,
     gpu_codes_handoff: bool = False,
     ipc_directory: str | None = None,
-) -> MossTTSLocalStreamingVocoderScheduler:
+    skip_vocoder: bool = False,
+) -> MossTTSLocalStreamingVocoderScheduler | SimpleScheduler:
+    if skip_vocoder:
+        from sglang_omni.models.moss_tts_local.payload_types import MossTTSLocalState
+        from sglang_omni.scheduling.pipeline_state import build_usage
+
+        def _passthrough_vocode(payload):
+            state = MossTTSLocalState.from_dict(payload.data)
+            state.audio_codes = None
+            payload.data = state.to_dict()
+            payload.data.update(modality="text", text="")
+            usage = build_usage(state)
+            if usage is not None:
+                payload.data["usage"] = usage
+            return payload
+
+        sched = SimpleScheduler(_passthrough_vocode, max_concurrency=8)
+        sched.admin = lambda action, payload=None: {  # type: ignore[attr-defined]
+            "success": True,
+            "message": "vocoder skipped",
+            "data": {"skipped": True, "unsupported": action != "model_info"},
+        }
+        return sched
     vocoder_cuda_graph = resolve_vocoder_cuda_graph(vocoder_cuda_graph)
     device = str(resolve_concrete_device(device, gpu_id))
     config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
