@@ -6,8 +6,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 
+import numpy as np
 import torch
 
 PRISM_STOP_THRESHOLD = 0.1
@@ -105,41 +107,134 @@ def build_prism_rollout_trace(
         stopped = stop_probabilities > PRISM_STOP_THRESHOLD
         if stopped[:frames].any() or (finish_reason == "stop" and not stopped[-1]):
             raise RuntimeError("Prism stop observations disagree with emitted frames")
-    action_streams = [
-        {
-            "name": "codes",
-            "stage": "tts_engine",
-            "modality": "audio",
-            "action_type": "discrete",
-            "layout": "time_depth_autoregressive",
-            "flatten_order": "time_major",
-            "shape": [frames, channels],
-            "vocab_size": model_identity["audio_vocab_size"],
-            "actions": codes.tolist(),
-            "logprobs": code_logprobs.tolist(),
-            "action_mask": torch.ones_like(codes).tolist(),
-            "deterministic_mask": None,
-            "channel_ids": list(range(channels)),
-            "channel_roles": [f"rvq_{channel}" for channel in range(channels)],
-        }
-    ]
-    if sampled_stop:
-        action_streams.append(
+    binary_trace = os.environ.get("OMNI_BINARY_TRACE", "0") == "1"
+    if binary_trace:
+        def _b64(arr: np.ndarray) -> str:
+            return base64.b64encode(np.ascontiguousarray(arr).tobytes()).decode("ascii")
+
+        action_streams = [
             {
-                "name": "stop_decisions",
+                "name": "codes",
                 "stage": "tts_engine",
-                "modality": "control",
+                "modality": "audio",
                 "action_type": "discrete",
-                "layout": "pre_frame_autoregressive",
+                "layout": "time_depth_autoregressive",
                 "flatten_order": "time_major",
-                "shape": [stop_count],
-                "vocab_size": 2,
-                "actions": stop_actions.tolist(),
-                "logprobs": stop_logprobs.tolist(),
-                "action_mask": torch.ones_like(stop_actions).tolist(),
+                "shape": [frames, channels],
+                "vocab_size": model_identity["audio_vocab_size"],
+                "actions": None,
+                "logprobs": None,
+                "action_mask": "all_ones",
                 "deterministic_mask": None,
+                "channel_ids": list(range(channels)),
+                "channel_roles": [f"rvq_{channel}" for channel in range(channels)],
             }
-        )
+        ]
+        if sampled_stop:
+            action_streams.append(
+                {
+                    "name": "stop_decisions",
+                    "stage": "tts_engine",
+                    "modality": "control",
+                    "action_type": "discrete",
+                    "layout": "pre_frame_autoregressive",
+                    "flatten_order": "time_major",
+                    "shape": [stop_count],
+                    "vocab_size": 2,
+                    "actions": None,
+                    "logprobs": None,
+                    "action_mask": "all_ones",
+                    "deterministic_mask": None,
+                }
+            )
+        p_rows = int(prompt["input_ids"].shape[0])
+        replay_inputs: dict[str, object] = {
+            "layout": "moss_prism_typed_v1",
+            "binary": True,
+            "prompt_rows_count": p_rows,
+            "n_vq": channels,
+        }
+        non_action_outputs = [
+            {
+                "name": "stop_probabilities",
+                "stage": "tts_engine",
+                "values": None,
+            }
+        ]
+        binary_payload: dict[str, object] = {
+            "codes_i16": _b64(codes.numpy().astype(np.int16, copy=False)),
+            "code_logprobs_f32": _b64(code_logprobs.numpy().astype(np.float32, copy=False)),
+            "stop_probabilities_f32": _b64(stop_probabilities.numpy().astype(np.float32, copy=False)),
+            "prompt_rows_i32": _b64(prompt["input_ids"].cpu().numpy().astype(np.int32, copy=False)),
+            "item_kind_u8": _b64(prompt["item_kind"].cpu().numpy().astype(np.uint8, copy=False)),
+            "audio_role_u8": _b64(prompt["audio_role"].cpu().numpy().astype(np.uint8, copy=False)),
+            "successor_audio_mask_u8": _b64(prompt["successor_audio_mask"].cpu().numpy().astype(np.uint8, copy=False)),
+            "successor_audio_codes_i16": _b64(prompt["successor_audio_codes"].cpu().numpy().astype(np.int16, copy=False)),
+            "target_history_retention_mask_u8": _b64(
+                prompt["target_history_retention_mask"].cpu().numpy().astype(np.uint8, copy=False)
+            ),
+        }
+        if sampled_stop:
+            binary_payload["stop_actions_u8"] = _b64(stop_actions.numpy().astype(np.uint8, copy=False))
+            binary_payload["stop_logprobs_f32"] = _b64(stop_logprobs.numpy().astype(np.float32, copy=False))
+    else:
+        action_streams = [
+            {
+                "name": "codes",
+                "stage": "tts_engine",
+                "modality": "audio",
+                "action_type": "discrete",
+                "layout": "time_depth_autoregressive",
+                "flatten_order": "time_major",
+                "shape": [frames, channels],
+                "vocab_size": model_identity["audio_vocab_size"],
+                "actions": codes.tolist(),
+                "logprobs": code_logprobs.tolist(),
+                "action_mask": torch.ones_like(codes).tolist(),
+                "deterministic_mask": None,
+                "channel_ids": list(range(channels)),
+                "channel_roles": [f"rvq_{channel}" for channel in range(channels)],
+            }
+        ]
+        if sampled_stop:
+            action_streams.append(
+                {
+                    "name": "stop_decisions",
+                    "stage": "tts_engine",
+                    "modality": "control",
+                    "action_type": "discrete",
+                    "layout": "pre_frame_autoregressive",
+                    "flatten_order": "time_major",
+                    "shape": [stop_count],
+                    "vocab_size": 2,
+                    "actions": stop_actions.tolist(),
+                    "logprobs": stop_logprobs.tolist(),
+                    "action_mask": torch.ones_like(stop_actions).tolist(),
+                    "deterministic_mask": None,
+                }
+            )
+        replay_inputs = {
+            "layout": "moss_prism_typed_v1",
+            "prompt_rows": prompt["input_ids"].tolist(),
+            **{
+                name: prompt[name].tolist()
+                for name in (
+                    "item_kind",
+                    "audio_role",
+                    "successor_audio_mask",
+                    "successor_audio_codes",
+                    "target_history_retention_mask",
+                )
+            },
+        }
+        non_action_outputs = [
+            {
+                "name": "stop_probabilities",
+                "stage": "tts_engine",
+                "values": stop_probabilities.tolist(),
+            }
+        ]
+        binary_payload = None
     trace = {
         "version": 2,
         "model_family": "moss_tts_prism",
@@ -156,31 +251,14 @@ def build_prism_rollout_trace(
             if sampled_stop
             else {**sampling, "stop_threshold": PRISM_STOP_THRESHOLD}
         ),
-        "replay_inputs": {
-            "layout": "moss_prism_typed_v1",
-            "prompt_rows": prompt["input_ids"].tolist(),
-            **{
-                name: prompt[name].tolist()
-                for name in (
-                    "item_kind",
-                    "audio_role",
-                    "successor_audio_mask",
-                    "successor_audio_codes",
-                    "target_history_retention_mask",
-                )
-            },
-        },
+        "replay_inputs": replay_inputs,
         "action_streams": action_streams,
-        "non_action_outputs": [
-            {
-                "name": "stop_probabilities",
-                "stage": "tts_engine",
-                "values": stop_probabilities.tolist(),
-            }
-        ],
+        "non_action_outputs": non_action_outputs,
         "finish_reason": finish_reason,
         "total_action_count": frames * channels + (stop_count if sampled_stop else 0),
     }
+    if binary_payload is not None:
+        trace["binary_v1"] = binary_payload
     if routed_experts is not None:
         # A truncated trajectory never feeds its last frame, so that row has no route.
         rows = len(prompt["input_ids"]) + frames - int(finish_reason == "length")
