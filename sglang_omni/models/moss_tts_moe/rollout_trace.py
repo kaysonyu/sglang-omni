@@ -8,7 +8,18 @@ import hashlib
 import json
 from pathlib import Path
 
+import numpy as np
 import torch
+
+try:
+    import orjson
+except ImportError:
+    orjson = None
+
+try:
+    import pybase64 as _b64
+except ImportError:
+    _b64 = base64
 
 PRISM_STOP_THRESHOLD = 0.1
 SAMPLED_STOP_SEMANTICS = "pre_frame_bernoulli_v1"
@@ -105,6 +116,7 @@ def build_prism_rollout_trace(
         stopped = stop_probabilities > PRISM_STOP_THRESHOLD
         if stopped[:frames].any() or (finish_reason == "stop" and not stopped[-1]):
             raise RuntimeError("Prism stop observations disagree with emitted frames")
+    use_orjson = orjson is not None
     action_streams = [
         {
             "name": "codes",
@@ -115,9 +127,17 @@ def build_prism_rollout_trace(
             "flatten_order": "time_major",
             "shape": [frames, channels],
             "vocab_size": model_identity["audio_vocab_size"],
-            "actions": codes.tolist(),
-            "logprobs": code_logprobs.tolist(),
-            "action_mask": torch.ones_like(codes).tolist(),
+            "actions": codes.contiguous().numpy() if use_orjson else codes.tolist(),
+            "logprobs": (
+                code_logprobs.contiguous().numpy()
+                if use_orjson
+                else code_logprobs.tolist()
+            ),
+            "action_mask": (
+                np.ones((frames, channels), dtype=np.int8)
+                if use_orjson
+                else torch.ones_like(codes).tolist()
+            ),
             "deterministic_mask": None,
             "channel_ids": list(range(channels)),
             "channel_roles": [f"rvq_{channel}" for channel in range(channels)],
@@ -134,9 +154,21 @@ def build_prism_rollout_trace(
                 "flatten_order": "time_major",
                 "shape": [stop_count],
                 "vocab_size": 2,
-                "actions": stop_actions.tolist(),
-                "logprobs": stop_logprobs.tolist(),
-                "action_mask": torch.ones_like(stop_actions).tolist(),
+                "actions": (
+                    stop_actions.contiguous().numpy()
+                    if use_orjson
+                    else stop_actions.tolist()
+                ),
+                "logprobs": (
+                    stop_logprobs.contiguous().numpy()
+                    if use_orjson
+                    else stop_logprobs.tolist()
+                ),
+                "action_mask": (
+                    np.ones((stop_count,), dtype=np.int8)
+                    if use_orjson
+                    else torch.ones_like(stop_actions).tolist()
+                ),
                 "deterministic_mask": None,
             }
         )
@@ -158,9 +190,17 @@ def build_prism_rollout_trace(
         ),
         "replay_inputs": {
             "layout": "moss_prism_typed_v1",
-            "prompt_rows": prompt["input_ids"].tolist(),
+            "prompt_rows": (
+                prompt["input_ids"].detach().cpu().contiguous().numpy()
+                if use_orjson
+                else prompt["input_ids"].tolist()
+            ),
             **{
-                name: prompt[name].tolist()
+                name: (
+                    prompt[name].detach().cpu().contiguous().numpy()
+                    if use_orjson
+                    else prompt[name].tolist()
+                )
                 for name in (
                     "item_kind",
                     "audio_role",
@@ -175,7 +215,11 @@ def build_prism_rollout_trace(
             {
                 "name": "stop_probabilities",
                 "stage": "tts_engine",
-                "values": stop_probabilities.tolist(),
+                "values": (
+                    stop_probabilities.contiguous().numpy()
+                    if use_orjson
+                    else stop_probabilities.tolist()
+                ),
             }
         ],
         "finish_reason": finish_reason,
@@ -193,8 +237,10 @@ def build_prism_rollout_trace(
             "layout": "fed_rows_moe_layers_topk_uint8",
             "moe_layers": list(moe_layers),
             "shape": list(routed_experts.shape),
-            "data": base64.b64encode(
+            "data": _b64.b64encode(
                 routed_experts.contiguous().numpy().tobytes()
-            ).decode(),
+            ).decode("ascii"),
         }
+    if use_orjson:
+        return orjson.dumps(trace, option=orjson.OPT_SERIALIZE_NUMPY)
     return json.dumps(trace, separators=(",", ":"), allow_nan=False).encode()

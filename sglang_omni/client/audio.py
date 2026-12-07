@@ -19,6 +19,11 @@ from functools import cache
 import numpy as np
 import soxr
 
+try:
+    import pybase64 as _b64
+except ImportError:
+    _b64 = base64
+
 logger = logging.getLogger(__name__)
 
 # Supported output formats and their MIME types
@@ -270,31 +275,23 @@ def encode_wav(audio: np.ndarray, sample_rate: int) -> bytes:
     block_align = num_channels * bits_per_sample // 8
     data_size = len(pcm_bytes)
 
-    buf = io.BytesIO()
-    # RIFF header
-    buf.write(b"RIFF")
-    buf.write(struct.pack("<I", 36 + data_size))
-    buf.write(b"WAVE")
-    # fmt chunk
-    buf.write(b"fmt ")
-    buf.write(struct.pack("<I", 16))  # chunk size
-    buf.write(
-        struct.pack(
-            "<HHIIHH",
-            1,
-            num_channels,
-            sample_rate,
-            byte_rate,
-            block_align,
-            bits_per_sample,
-        )
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + data_size,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        num_channels,
+        sample_rate,
+        byte_rate,
+        block_align,
+        bits_per_sample,
+        b"data",
+        data_size,
     )
-    # data chunk
-    buf.write(b"data")
-    buf.write(struct.pack("<I", data_size))
-    buf.write(pcm_bytes)
-
-    return buf.getvalue()
+    return header + pcm_bytes
 
 
 def resample_linear(audio: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
@@ -387,7 +384,9 @@ def encode_pcm(audio: object, sample_rate: int) -> bytes:
     if audio.dtype == np.int16:
         pcm = audio.astype("<i2", copy=False)
     else:
-        pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2")
+        scaled = np.clip(audio, np.float32(-1.0), np.float32(1.0))
+        np.multiply(scaled, np.float32(32767.0), out=scaled)
+        pcm = scaled.astype("<i2")
     if pcm.ndim == 2:
         pcm = np.ascontiguousarray(pcm.T)
     else:
@@ -614,4 +613,4 @@ def audio_to_base64(
     encoded_audio = encode_audio(
         audio, response_format=output_format, sample_rate=sample_rate
     )
-    return base64.b64encode(encoded_audio.audio_bytes).decode("ascii")
+    return _b64.b64encode(encoded_audio.audio_bytes).decode("ascii")

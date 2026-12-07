@@ -293,7 +293,17 @@ class MossTTSMoESGLangModel(nn.Module):
     model_identity: dict[str, str | int | bool] | None = None
     moe_layers: tuple[int, ...] = ()
     route_ids: torch.Tensor | None = None
+    quant_config: QuantizationConfig | None = None
     _initial_weights_loaded: bool = False
+    _weight_load_cache: (
+        tuple[
+            bool,
+            dict[str, nn.Parameter],
+            dict[str, tuple[str, str | int | None]],
+            dict[str, nn.Module],
+        ]
+        | None
+    ) = None
 
     def rollout_model_info(self) -> dict[str, object]:
         info: dict[str, object] = {
@@ -736,12 +746,27 @@ class MossTTSMoESGLangModel(nn.Module):
         else:
             raise ValueError(f"Unsupported FP8 shard {shard!r} for {target}")
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+    def _apply(self, fn, recurse: bool = True):
+        self._weight_load_cache = None
+        return super()._apply(fn, recurse=recurse)
+
+    def _get_weight_load_tables(
+        self, online_quant: bool
+    ) -> tuple[
+        dict[str, nn.Parameter],
+        dict[str, tuple[str, str | int | None]],
+        dict[str, nn.Module],
+    ]:
+        cached = self._weight_load_cache
+        if (
+            self._initial_weights_loaded
+            and cached is not None
+            and cached[0] == online_quant
+        ):
+            return cached[1], cached[2], cached[3]
         params = dict(self.named_parameters())
-        online_quant = self.quant_config is not None and not getattr(
-            self.quant_config, "is_checkpoint_fp8_serialized", False
-        )
-        mapping = {}
+        mapping: dict[str, tuple[str, str | int | None]] = {}
+        expert_modules: dict[str, nn.Module] = {}
         for name in params:
             if online_quant and self._is_online_quant_scale(name):
                 continue
@@ -756,8 +781,14 @@ class MossTTSMoESGLangModel(nn.Module):
                         shard,
                     )
             elif name.endswith(".experts.w13_weight"):
+                prefix = name.rsplit(".", 1)[0]
+                if prefix not in expert_modules:
+                    expert_modules[prefix] = self.get_submodule(prefix)
                 mapping[name.replace(".w13_weight", ".gate_up_proj")] = (name, "w13")
             elif name.endswith(".experts.w2_weight"):
+                prefix = name.rsplit(".", 1)[0]
+                if prefix not in expert_modules:
+                    expert_modules[prefix] = self.get_submodule(prefix)
                 mapping[name.replace(".w2_weight", ".down_proj")] = (name, "w2")
             elif ".gate_up_proj." in name:
                 for projection, shard in (("gate_proj", 0), ("up_proj", 1)):
@@ -767,6 +798,15 @@ class MossTTSMoESGLangModel(nn.Module):
                     )
             else:
                 mapping[name] = (name, None)
+        if self._initial_weights_loaded:
+            self._weight_load_cache = (online_quant, params, mapping, expert_modules)
+        return params, mapping, expert_modules
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        online_quant = self.quant_config is not None and not getattr(
+            self.quant_config, "is_checkpoint_fp8_serialized", False
+        )
+        params, mapping, expert_modules = self._get_weight_load_tables(online_quant)
         seen = set()
         loaded_parameters = set()
         for name, weight in weights:
@@ -781,7 +821,10 @@ class MossTTSMoESGLangModel(nn.Module):
                 if target not in params:
                     raise ValueError(f"Unexpected expert checkpoint tensor: {name}")
                 param = params[target]
-                experts = self.get_submodule(prefix)
+                experts = expert_modules.get(prefix)
+                if experts is None:
+                    experts = self.get_submodule(prefix)
+                    expert_modules[prefix] = experts
                 if (
                     self._initial_weights_loaded
                     and param.dtype == torch.float8_e4m3fn
@@ -826,7 +869,11 @@ class MossTTSMoESGLangModel(nn.Module):
                 and weight.dtype != torch.float8_e4m3fn
             ):
                 if shard in ("w13", "w2"):
-                    experts = self.get_submodule(target.rsplit(".", 1)[0])
+                    prefix = target.rsplit(".", 1)[0]
+                    experts = expert_modules.get(prefix)
+                    if experts is None:
+                        experts = self.get_submodule(prefix)
+                        expert_modules[prefix] = experts
                     for expert_index, expert_weight in enumerate(weight.unbind(0)):
                         self._update_fp8_expert_weight(
                             experts, param, shard, expert_index, expert_weight
@@ -834,7 +881,11 @@ class MossTTSMoESGLangModel(nn.Module):
                 else:
                     self._update_fp8_linear_weight(target, param, shard, weight)
             elif shard in ("w13", "w2"):
-                experts = self.get_submodule(target.rsplit(".", 1)[0])
+                prefix = target.rsplit(".", 1)[0]
+                experts = expert_modules.get(prefix)
+                if experts is None:
+                    experts = self.get_submodule(prefix)
+                    expert_modules[prefix] = experts
                 if experts.moe_tp_size == 1 and experts.moe_ep_size == 1:
                     param.weight_loader(param, weight, f"{name}.weight", shard_id=shard)
                 else:
@@ -900,6 +951,7 @@ class MossTTSMoESGLangModel(nn.Module):
                 pass
             self.loaded_checkpoint_tensors = frozenset(seen)
             self._initial_weights_loaded = True
+            self._weight_load_cache = (online_quant, params, mapping, expert_modules)
 
     def decode_with_feedback(self, inputs, positions, forward_batch):
         """Carry a layer's rounded residual into the next norm and sample directly into the frame."""

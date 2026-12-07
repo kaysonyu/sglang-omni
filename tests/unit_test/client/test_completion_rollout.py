@@ -283,3 +283,41 @@ def test_extract_inputs_passes_pretokenized_multimodal_train_inputs() -> None:
         "input_ids": [1, 2, 3],
         "multimodal_train_inputs": bundle,
     }
+
+
+def test_completion_decodes_or_preserves_omni_rollout_bytes() -> None:
+    raw = b'{"version":2,"model_family":"moss_tts_prism","stages":["tts_engine"]}'
+    payload = {
+        "text": "",
+        "finish_reason": "stop",
+        "weight_version": "v4",
+        "omni_rollout": raw,
+        "audio_data": np.array([0.0, 0.25, -0.5], dtype=np.float32),
+        "sample_rate": 24000,
+    }
+    client = Client(SubmitStubCoordinator(payload))
+
+    preserved = asyncio.run(
+        client.completion(
+            GenerateRequest(
+                prompt="hi", stream=False, preserve_omni_rollout_bytes=True
+            ),
+            request_id="r-raw",
+        )
+    )
+    assert preserved.omni_rollout is None
+    assert preserved.omni_rollout_bytes == raw
+    assert preserved.audio is not None
+
+    decoded = asyncio.run(
+        client.completion(
+            GenerateRequest(prompt="hi", stream=False),
+            request_id="r-dict",
+        )
+    )
+    assert decoded.omni_rollout == {
+        "version": 2,
+        "model_family": "moss_tts_prism",
+        "stages": ["tts_engine"],
+    }
+    assert decoded.omni_rollout_bytes == raw
