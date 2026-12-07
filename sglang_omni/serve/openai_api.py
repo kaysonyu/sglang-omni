@@ -33,6 +33,7 @@ from typing import AsyncGenerator, AsyncIterator, Literal
 from urllib.parse import quote
 
 import anyio
+import msgspec
 from fastapi import (
     Depends,
     FastAPI,
@@ -1588,12 +1589,19 @@ def register_generate(app: FastAPI) -> None:
                 status_code=generation_error_status_code(exc), detail=str(exc)
             ) from exc
 
-        content = build_generate_response(req, result, audio_format).model_dump()
-        if isinstance(result, UMMCompletionResult):
-            content["segments"] = [segment.to_dict() for segment in result.segments]
-        else:
-            pass
-        return JSONResponse(content=content)
+        prompt_tokens, completion_tokens, finish_type = _validate_generate_response(
+            req, result
+        )
+        body = await asyncio.to_thread(
+            encode_generate_response,
+            req,
+            result,
+            audio_format,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            finish_type=finish_type,
+        )
+        return Response(content=body, media_type="application/json")
 
 
 async def generate_stream(
@@ -1725,14 +1733,14 @@ def build_rollout_generate_request(req: RolloutGenerateRequest) -> GenerateReque
             else None
         ),
         metadata=metadata,
+        preserve_omni_rollout_bytes=True,
     )
 
 
-def build_generate_response(
+def _validate_generate_response(
     req: RolloutGenerateRequest,
     result: CompletionResult,
-    audio_format: str,
-) -> GenerateResponse:
+) -> tuple[int, int, str]:
     usage = result.usage
     completion_tokens = (
         usage.completion_tokens
@@ -1744,15 +1752,13 @@ def build_generate_response(
         if usage is not None and usage.prompt_tokens is not None
         else 0
     )
-
     finish_type = result.finish_reason or "stop"
-    finish_reason = GenerateFinishReason(
-        type=finish_type,
-        length=completion_tokens if finish_type == "length" else None,
+    has_omni_rollout = (
+        result.omni_rollout is not None or result.omni_rollout_bytes is not None
     )
     # (Jingwen): Validate that return_logprob has a backend carrier: text token
     # logprobs or omni_rollout action logprobs, depending on modality.
-    if result.omni_rollout is None and (
+    if not has_omni_rollout and (
         req.return_omni_rollout
         or (req.return_logprob and result.output_token_logprobs is None)
     ):
@@ -1764,8 +1770,6 @@ def build_generate_response(
                 "audio (set return_omni_rollout=true for audio logprobs)"
             ),
         )
-    else:
-        pass
     if (
         req.return_logprob
         and result.output_token_logprobs is not None
@@ -1779,8 +1783,21 @@ def build_generate_response(
                 f"completion_tokens={completion_tokens}"
             ),
         )
-    else:
-        pass
+    return prompt_tokens, completion_tokens, finish_type
+
+
+def build_generate_response(
+    req: RolloutGenerateRequest,
+    result: CompletionResult,
+    audio_format: str,
+) -> GenerateResponse:
+    prompt_tokens, completion_tokens, finish_type = _validate_generate_response(
+        req, result
+    )
+    finish_reason = GenerateFinishReason(
+        type=finish_type,
+        length=completion_tokens if finish_type == "length" else None,
+    )
     audio: GenerateAudio | None = None
     if req.return_audio and result.audio is not None:
         audio = GenerateAudio(
@@ -1788,8 +1805,13 @@ def build_generate_response(
             format=audio_format,
             sample_rate=result.audio.sample_rate,
         )
-    else:
-        pass
+
+    omni_rollout: dict[str, object] | None = None
+    if req.return_omni_rollout:
+        if result.omni_rollout is not None:
+            omni_rollout = result.omni_rollout
+        elif result.omni_rollout_bytes is not None:
+            omni_rollout = msgspec.json.decode(result.omni_rollout_bytes)
 
     meta_info = GenerateMetaInfo(
         finish_reason=finish_reason,
@@ -1800,9 +1822,67 @@ def build_generate_response(
         output_token_logprobs=(
             result.output_token_logprobs if req.return_logprob else None
         ),
-        omni_rollout=result.omni_rollout if req.return_omni_rollout else None,
+        omni_rollout=omni_rollout,
     )
     return GenerateResponse(text=result.text, audio=audio, meta_info=meta_info)
+
+
+def encode_generate_response(
+    req: RolloutGenerateRequest,
+    result: CompletionResult,
+    audio_format: str,
+    *,
+    prompt_tokens: int,
+    completion_tokens: int,
+    finish_type: str,
+) -> bytes:
+    audio_dict: dict[str, object] | None = None
+    if req.return_audio and result.audio is not None:
+        audio_dict = {
+            "data": result.audio.data,
+            "path": None,
+            "format": audio_format,
+            "sample_rate": result.audio.sample_rate,
+        }
+    omni_rollout_payload: object = None
+    if req.return_omni_rollout:
+        if result.omni_rollout_bytes is not None:
+            omni_rollout_payload = msgspec.Raw(result.omni_rollout_bytes)
+        else:
+            omni_rollout_payload = result.omni_rollout
+    content: dict[str, object] = {
+        "text": result.text,
+        "audio": audio_dict,
+        "meta_info": {
+            "finish_reason": {
+                "type": finish_type,
+                "length": completion_tokens if finish_type == "length" else None,
+            },
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "cached_tokens": 0,
+            "weight_version": result.weight_version,
+            "request_metadata": req.metadata,
+            "output_token_logprobs": (
+                result.output_token_logprobs if req.return_logprob else None
+            ),
+            "omni_rollout": omni_rollout_payload,
+        },
+    }
+    if isinstance(result, UMMCompletionResult):
+        content["segments"] = [segment.to_dict() for segment in result.segments]
+    try:
+        return msgspec.json.encode(content)
+    except TypeError:
+        fallback = build_generate_response(req, result, audio_format).model_dump()
+        if isinstance(result, UMMCompletionResult):
+            fallback["segments"] = [segment.to_dict() for segment in result.segments]
+        return json.dumps(
+            fallback,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
 
 
 def realtime_unavailable_response(message: str) -> JSONResponse:

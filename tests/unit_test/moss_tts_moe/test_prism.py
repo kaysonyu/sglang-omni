@@ -811,3 +811,43 @@ def test_decode_prologue_is_an_explicit_factory_option(
         "model", enable_decode_attention_prologue=enabled
     )
     assert constructor.call_args.kwargs["enable_decode_attention_prologue"] is enabled
+
+
+@pytest.mark.parametrize(
+    "enable_rl,explicit_idle,expected_idle",
+    [
+        (False, None, False),
+        (True, None, True),
+        (False, True, True),
+        (True, False, False),
+    ],
+)
+def test_rl_idle_prefill_coalescing_and_async_decode_min_batch_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+    enable_rl: bool,
+    explicit_idle: bool | None,
+    expected_idle: bool,
+) -> None:
+    builder = MossTTSMoEEngineBuilder(
+        enable_rl=enable_rl,
+        prefill_coalesce_when_idle=explicit_idle,
+    )
+    scheduler_options = builder.extra_scheduler_kwargs()
+    assert builder.async_decode_min_batch_size == 1
+    assert scheduler_options["async_decode_min_batch_size"] == 1
+    assert scheduler_options["prefill_coalesce_when_idle"] is expected_idle
+
+    constructor = Mock()
+    monkeypatch.setattr(stage_module, "MossTTSMoEEngineBuilder", constructor)
+    stage_module.create_sglang_tts_engine_executor(
+        "model",
+        enable_rl=enable_rl,
+        prefill_coalesce_when_idle=explicit_idle,
+    )
+    assert constructor.call_args.kwargs["async_decode_min_batch_size"] == 1
+    assert constructor.call_args.kwargs["prefill_coalesce_when_idle"] is explicit_idle
+
+    with pytest.raises(ValueError, match="async_decode_min_batch_size"):
+        MossTTSMoEEngineBuilder(async_decode_min_batch_size=0)
+    with pytest.raises(ValueError, match="prefill_coalesce_when_idle"):
+        MossTTSMoEEngineBuilder(prefill_coalesce_when_idle=1)  # type: ignore[arg-type]

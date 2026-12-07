@@ -139,12 +139,13 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
         enable_rl: bool = False,
         capture_routes: bool = False,
         enable_async_decode: bool = True,
-        async_decode_min_batch_size: int = 2,
+        async_decode_min_batch_size: int = 1,
         enable_decode_attention_prologue: bool = False,
         prefill_coalesce_requests: int = 8,
         prefill_coalesce_wait_ms: float | None = None,
         prefill_coalesce_notice_anchor: bool = True,
         prefill_coalesce_notice_wait_ms: float | None = None,
+        prefill_coalesce_when_idle: bool | None = None,
         tp_rank: int = 0,
         tp_size: int = 1,
         nccl_port: int | None = None,
@@ -167,6 +168,16 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
             )
         else:
             pass
+        if (
+            isinstance(async_decode_min_batch_size, bool)
+            or not isinstance(async_decode_min_batch_size, int)
+            or async_decode_min_batch_size < 1
+        ):
+            raise ValueError("async_decode_min_batch_size must be a positive integer")
+        if prefill_coalesce_when_idle is not None and not isinstance(
+            prefill_coalesce_when_idle, bool
+        ):
+            raise ValueError("prefill_coalesce_when_idle must be a boolean")
         if refill_chunk_count is not None and (
             not isinstance(refill_chunk_count, int) or refill_chunk_count < 1
         ):
@@ -184,6 +195,11 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
         self.prefill_coalesce_wait_ms = prefill_coalesce_wait_ms
         self.prefill_coalesce_notice_anchor = prefill_coalesce_notice_anchor
         self.prefill_coalesce_notice_wait_ms = prefill_coalesce_notice_wait_ms
+        self.prefill_coalesce_when_idle = (
+            bool(enable_rl)
+            if prefill_coalesce_when_idle is None
+            else prefill_coalesce_when_idle
+        )
         self.initial_chunk_frames = initial_chunk_frames
         self.refill_chunk_frames = refill_chunk_frames
         self.refill_chunk_count = refill_chunk_count
@@ -454,6 +470,7 @@ class MossTTSMoEEngineBuilder(MossTtsEngineBuilder):
                 if self.prefill_coalesce_notice_wait_ms is None
                 else self.prefill_coalesce_notice_wait_ms
             ),
+            "prefill_coalesce_when_idle": self.prefill_coalesce_when_idle,
             "synchronize_prefill_coalescing": self.tp_size > 1,
             "stream_output_builder": MoEStreamOutputBuilder(),
         }

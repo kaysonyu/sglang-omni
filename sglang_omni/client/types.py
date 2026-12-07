@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
@@ -165,6 +166,7 @@ class GenerateRequest:
     multimodal_train_inputs: dict[str, object] | None = None
 
     metadata: dict[str, object] = field(default_factory=dict)
+    preserve_omni_rollout_bytes: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -199,6 +201,7 @@ class GenerateChunk:
     logprobs: list[float] | None = None
     output_token_logprobs: list[list[float | int]] | None = None
     omni_rollout: dict[str, object] | None = None
+    omni_rollout_bytes: bytes | None = None
     finish_reason: str | None = None
     # note (Yucheng Hu): None preserves typed producers; empty marks a synthetic terminal reason.
     model_finish_reason: str | None = None
@@ -230,7 +233,15 @@ class GenerateChunk:
             "text": self.text,
             "logprobs": self.logprobs,
             "output_token_logprobs": self.output_token_logprobs,
-            "omni_rollout": self.omni_rollout,
+            "omni_rollout": (
+                self.omni_rollout
+                if self.omni_rollout is not None
+                else (
+                    json.loads(self.omni_rollout_bytes)
+                    if self.omni_rollout_bytes is not None
+                    else None
+                )
+            ),
             "finish_reason": self.finish_reason,
             "model_finish_reason": self.reported_finish_reason,
             "usage": self.usage.to_dict() if self.usage else None,
@@ -364,6 +375,7 @@ class CompletionResult:
     usage: UsageInfo | None = None
     output_token_logprobs: list[list[float | int]] | None = None
     omni_rollout: dict[str, object] | None = None
+    omni_rollout_bytes: bytes | None = None
     weight_version: str | None = None
     spec_tokens_details: SpecTokensDetailsDict | None = None
     language: str | None = None

@@ -61,6 +61,24 @@ class EncodeAudioOptions(TypedDict, total=False):
     allow_format_fallback: bool
 
 
+def _encode_completion_audio(
+    audio_chunks: list[object],
+    sample_rate: int,
+    audio_format: str,
+) -> str:
+    if len(audio_chunks) == 1:
+        combined = audio_chunks[0]
+    else:
+        arrays = [to_numpy(c) for c in audio_chunks]
+        axis = -1 if arrays[0].ndim > 1 else 0
+        combined = np.concatenate(arrays, axis=axis)
+    return audio_to_base64(
+        combined,
+        sample_rate=sample_rate,
+        output_format=audio_format,
+    )
+
+
 def stop_string_start(text: str, stop: list[str]) -> int | None:
     """Where the matched stop string starts: the first, in request order, in text."""
     for stop_string in stop:
@@ -229,6 +247,7 @@ class Client:
         logprobs_parts: list[list[float | int]] = []
         saw_output_token_logprobs = False
         omni_rollout: dict[str, object] | None = None
+        omni_rollout_bytes: bytes | None = None
         weight_version: str | None = None
         spec_tokens_details: SpecTokensDetailsDict | None = None
         language: str | None = None
@@ -270,8 +289,14 @@ class Client:
                 logprobs_parts.extend(chunk.output_token_logprobs)
             else:
                 pass
+            if chunk.omni_rollout_bytes is not None:
+                omni_rollout_bytes = chunk.omni_rollout_bytes
+                omni_rollout = None
+            else:
+                pass
             if chunk.omni_rollout is not None:
                 omni_rollout = chunk.omni_rollout
+                omni_rollout_bytes = None
             else:
                 pass
             if chunk.weight_version is not None:
@@ -307,22 +332,29 @@ class Client:
 
         audio: CompletionAudio | None = None
         if audio_chunks:
-            if len(audio_chunks) == 1:
-                combined = audio_chunks[0]
-            else:
-                arrays = [to_numpy(c) for c in audio_chunks]
-                axis = -1 if arrays[0].ndim > 1 else 0
-                combined = np.concatenate(arrays, axis=axis)
-            audio_b64 = audio_to_base64(
-                combined,
-                sample_rate=sample_rate or DEFAULT_SAMPLE_RATE,
-                output_format=audio_format,
+            resolved_sample_rate = sample_rate or DEFAULT_SAMPLE_RATE
+            audio_b64 = await asyncio.to_thread(
+                _encode_completion_audio,
+                audio_chunks,
+                resolved_sample_rate,
+                audio_format,
             )
             audio = CompletionAudio(
                 id=f"audio-{request_id}",
                 data=audio_b64,
                 transcript=full_text if full_text else None,
-                sample_rate=sample_rate or DEFAULT_SAMPLE_RATE,
+                sample_rate=resolved_sample_rate,
+            )
+        else:
+            pass
+
+        if (
+            omni_rollout is None
+            and omni_rollout_bytes is not None
+            and not request.preserve_omni_rollout_bytes
+        ):
+            omni_rollout = await asyncio.to_thread(
+                msgspec.json.decode, omni_rollout_bytes
             )
         else:
             pass
@@ -338,6 +370,7 @@ class Client:
                 logprobs_parts if saw_output_token_logprobs else None
             ),
             omni_rollout=omni_rollout,
+            omni_rollout_bytes=omni_rollout_bytes,
             weight_version=weight_version,
             spec_tokens_details=spec_tokens_details,
             language=language,
@@ -703,13 +736,11 @@ class Client:
 
     @staticmethod
     def set_audio_data(chunk: GenerateChunk, data: Mapping[str, object]) -> None:
-        audio_data = data.get("audio_data") or data.get("audio")
+        audio_data = data.get("audio_data")
+        if audio_data is None:
+            audio_data = data.get("audio")
         if audio_data is None and data.get("audio_waveform") is not None:
             raw = data.get("audio_waveform")
-            if isinstance(raw, memoryview):
-                raw = raw.tobytes()
-            else:
-                pass
             dtype = np.dtype(data.get("audio_waveform_dtype", "float32"))
             arr = np.frombuffer(raw, dtype=dtype)
             shape = data.get("audio_waveform_shape")
@@ -855,11 +886,10 @@ class Client:
                 pass
             omni_rollout = result.get("omni_rollout")
             if omni_rollout is not None:
-                chunk.omni_rollout = (
-                    json.loads(omni_rollout)
-                    if isinstance(omni_rollout, (bytes, bytearray))
-                    else omni_rollout
-                )
+                if isinstance(omni_rollout, (bytes, bytearray)):
+                    chunk.omni_rollout_bytes = bytes(omni_rollout)
+                else:
+                    chunk.omni_rollout = omni_rollout
             else:
                 pass
             weight_version = result.get("weight_version")
@@ -972,11 +1002,10 @@ class Client:
                 pass
             omni_rollout = data.get("omni_rollout")
             if omni_rollout is not None:
-                chunk.omni_rollout = (
-                    json.loads(omni_rollout)
-                    if isinstance(omni_rollout, (bytes, bytearray))
-                    else omni_rollout
-                )
+                if isinstance(omni_rollout, (bytes, bytearray)):
+                    chunk.omni_rollout_bytes = bytes(omni_rollout)
+                else:
+                    chunk.omni_rollout = omni_rollout
             else:
                 pass
             weight_version = data.get("weight_version")

@@ -563,3 +563,65 @@ def test_generate_rejects_malformed_multimodal_tensor_specs() -> None:
         assert resp.status_code == 422, spec
 
     assert client.requests == []
+
+
+def test_generate_splices_preencoded_omni_rollout_bytes_without_dict_roundtrip() -> None:
+    raw_trace = (
+        b'{"version":2,"model_family":"moss_tts_prism","stages":["tts_engine"],'
+        b'"total_action_count":8,"action_streams":[{"name":"codes","actions":[[1,2]]}]}'
+    )
+    result = CompletionResult(
+        request_id="r-bytes",
+        text="",
+        audio=CompletionAudio(
+            id="audio-r-bytes", data="QUJD", sample_rate=24000
+        ),
+        finish_reason="stop",
+        usage=UsageInfo(prompt_tokens=12, completion_tokens=1, total_tokens=13),
+        omni_rollout=None,
+        omni_rollout_bytes=raw_trace,
+        weight_version="v11",
+    )
+    client = RolloutClient(result)
+    tc = TestClient(create_app(client, model_name="moss-tts-moe"))
+
+    resp = tc.post(
+        "/generate",
+        json={
+            "prompt": {"script": "hello"},
+            "sampling_params": {},
+            "return_logprob": True,
+            "return_omni_rollout": True,
+            "return_audio": True,
+        },
+    )
+
+    assert resp.status_code == 200
+    assert client.requests[0].preserve_omni_rollout_bytes is True
+    assert result.omni_rollout is None
+    body = resp.json()
+    assert body["audio"] == {
+        "data": "QUJD",
+        "path": None,
+        "format": "wav",
+        "sample_rate": 24000,
+    }
+    assert body["meta_info"]["omni_rollout"] == {
+        "version": 2,
+        "model_family": "moss_tts_prism",
+        "stages": ["tts_engine"],
+        "total_action_count": 8,
+        "action_streams": [{"name": "codes", "actions": [[1, 2]]}],
+    }
+
+    omitted = tc.post(
+        "/generate",
+        json={
+            "prompt": {"script": "hello"},
+            "sampling_params": {},
+            "return_logprob": False,
+            "return_omni_rollout": False,
+        },
+    )
+    assert omitted.status_code == 200
+    assert omitted.json()["meta_info"]["omni_rollout"] is None
