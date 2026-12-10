@@ -45,9 +45,27 @@ class MoESpeechControls(BaseModel):
     global_tokens: int | None = None
 
 
+def is_valid_vq_codes_matrix(raw_codes: object) -> bool:
+    """Check that raw JSON audio codes form a rectangular 2D integer matrix."""
+    if not isinstance(raw_codes, list) or not raw_codes:
+        return False
+    elif any(
+        not isinstance(frame_codes, list)
+        or not frame_codes
+        or any(
+            isinstance(code_value, bool) or not isinstance(code_value, int)
+            for code_value in frame_codes
+        )
+        for frame_codes in raw_codes
+    ):
+        return False
+    else:
+        return len({len(frame_codes) for frame_codes in raw_codes}) == 1
+
+
 class MoESpeechPromptFields(MoESpeechControls):
     script: str | list[MoESpeechScriptSegment] | None = None
-    audio_prefix: SpeechReference | str | None = None
+    audio_prefix: SpeechReference | list[list[int]] | str | None = None
 
 
 class MoESpeechRequest(MoESpeechPromptFields, CreateSpeechRequest):
@@ -88,6 +106,31 @@ class MoESpeechRequestAdapter(SpeechRequestValidator):
             raise bad_request("global_tokens must be an integer", param="global_tokens")
         else:
             pass
+        audio_prefix = payload.get("audio_prefix")
+        if audio_prefix is None or isinstance(audio_prefix, str):
+            pass
+        elif isinstance(audio_prefix, list):
+            if not is_valid_vq_codes_matrix(audio_prefix):
+                raise bad_request(
+                    "audio_prefix token list must be a non-empty 2D list of integers",
+                    param="audio_prefix",
+                )
+            else:
+                pass
+        elif isinstance(audio_prefix, Mapping):
+            prefix_codes = audio_prefix.get("vq_codes")
+            if prefix_codes is not None and not is_valid_vq_codes_matrix(prefix_codes):
+                raise bad_request(
+                    "audio_prefix.vq_codes must be a non-empty 2D list of integers",
+                    param="audio_prefix.vq_codes",
+                )
+            else:
+                pass
+        else:
+            raise bad_request(
+                "audio_prefix must be a string, reference object, or 2D list of integers",
+                param="audio_prefix",
+            )
 
     def validate_prompt_fields(
         self, request: MoESpeechRequest | MoESpeechBatchRequest
@@ -183,8 +226,13 @@ class MoESpeechRequestAdapter(SpeechRequestValidator):
         else:
             pass
         if request.audio_prefix is not None:
+            raw_prefix = (
+                SpeechReference(vq_codes=request.audio_prefix)
+                if isinstance(request.audio_prefix, list)
+                else request.audio_prefix
+            )
             updates["audio_prefix"] = self.normalize_speech_reference(
-                request.audio_prefix, param="audio_prefix"
+                raw_prefix, param="audio_prefix"
             )
         else:
             pass
@@ -220,11 +268,14 @@ class MoESpeechRequestAdapter(SpeechRequestValidator):
         else:
             tts_params["reference_attributes"] = {}
         if request.audio_prefix is not None:
-            tts_params["audio_prefix"] = (
-                request.audio_prefix.model_dump(exclude_none=True)
-                if isinstance(request.audio_prefix, SpeechReference)
-                else request.audio_prefix
-            )
+            if isinstance(request.audio_prefix, SpeechReference):
+                tts_params["audio_prefix"] = request.audio_prefix.model_dump(
+                    exclude_none=True
+                )
+            elif isinstance(request.audio_prefix, list):
+                tts_params["audio_prefix"] = {"vq_codes": request.audio_prefix}
+            else:
+                tts_params["audio_prefix"] = request.audio_prefix
         else:
             pass
         return tts_params

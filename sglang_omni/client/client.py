@@ -228,6 +228,7 @@ class Client:
         finish_reason: str | None = None
         logprobs_parts: list[list[float | int]] = []
         saw_output_token_logprobs = False
+        audio_codes: list[list[int]] | None = None
         omni_rollout: dict[str, object] | None = None
         weight_version: str | None = None
         spec_tokens_details: SpecTokensDetailsDict | None = None
@@ -268,6 +269,10 @@ class Client:
             if chunk.output_token_logprobs is not None:
                 saw_output_token_logprobs = True
                 logprobs_parts.extend(chunk.output_token_logprobs)
+            else:
+                pass
+            if chunk.audio_codes is not None:
+                audio_codes = chunk.audio_codes
             else:
                 pass
             if chunk.omni_rollout is not None:
@@ -337,6 +342,7 @@ class Client:
             output_token_logprobs=(
                 logprobs_parts if saw_output_token_logprobs else None
             ),
+            audio_codes=audio_codes,
             omni_rollout=omni_rollout,
             weight_version=weight_version,
             spec_tokens_details=spec_tokens_details,
@@ -853,6 +859,11 @@ class Client:
                 chunk.output_token_logprobs = output_token_logprobs
             else:
                 pass
+            output_audio_codes = result.get("output_audio_codes")
+            if output_audio_codes is not None:
+                chunk.audio_codes = output_audio_codes
+            else:
+                pass
             omni_rollout = result.get("omni_rollout")
             if omni_rollout is not None:
                 chunk.omni_rollout = (
@@ -968,6 +979,11 @@ class Client:
             output_token_logprobs = data.get("output_token_logprobs")
             if output_token_logprobs is not None:
                 chunk.output_token_logprobs = output_token_logprobs
+            else:
+                pass
+            output_audio_codes = data.get("output_audio_codes")
+            if output_audio_codes is not None:
+                chunk.audio_codes = output_audio_codes
             else:
                 pass
             omni_rollout = data.get("omni_rollout")

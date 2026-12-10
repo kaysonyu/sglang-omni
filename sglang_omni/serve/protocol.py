@@ -380,6 +380,7 @@ class RolloutGenerateRequest(BaseModel):
     return_routed_experts: bool = False
     return_indexer_topk: bool = False
     return_audio: bool = Field(default=True, strict=True)
+    return_audio_codes: bool = False
     response_format: str | None = None
 
     @field_validator("input_ids")
@@ -423,6 +424,7 @@ class GenerateMetaInfo(BaseModel):
     weight_version: str | None = None
     request_metadata: dict[str, object] | None = None
     output_token_logprobs: list[object] | None = None
+    audio_codes: list[list[int]] | None = None
     omni_rollout: dict[str, object] | None = None
 
 

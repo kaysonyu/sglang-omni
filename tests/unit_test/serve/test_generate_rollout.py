@@ -563,3 +563,53 @@ def test_generate_rejects_malformed_multimodal_tensor_specs() -> None:
         assert resp.status_code == 422, spec
 
     assert client.requests == []
+
+
+def test_generate_returns_audio_codes_when_requested() -> None:
+    result = text_result()
+    result.output_token_logprobs = None
+    result.audio_codes = [[11, 12], [21, 22]]
+    client = RolloutClient(result)
+    tc = TestClient(create_app(client, model_name="moss-tts-moe"))
+
+    resp = tc.post(
+        "/generate",
+        json={
+            "prompt": {"script": "hello", "audio_prefix": [[1, 2]]},
+            "sampling_params": {},
+            "return_logprob": False,
+            "return_audio_codes": True,
+        },
+    )
+    assert resp.status_code == 200
+    assert client.requests[0].extra_params["return_audio_codes"] is True
+    assert resp.json()["meta_info"]["audio_codes"] == [[11, 12], [21, 22]]
+
+    omitted = tc.post(
+        "/generate",
+        json={
+            "prompt": {"script": "hello"},
+            "sampling_params": {},
+            "return_logprob": False,
+            "return_audio_codes": False,
+        },
+    )
+    assert omitted.status_code == 200
+    assert omitted.json()["meta_info"]["audio_codes"] is None
+
+    missing_result = text_result()
+    missing_result.output_token_logprobs = None
+    missing_tc = TestClient(
+        create_app(RolloutClient(missing_result), model_name="qwen3-omni")
+    )
+    missing = missing_tc.post(
+        "/generate",
+        json={
+            "prompt": "hi",
+            "sampling_params": {},
+            "return_logprob": False,
+            "return_audio_codes": True,
+        },
+    )
+    assert missing.status_code == 501
+    assert "audio_codes" in missing.text
