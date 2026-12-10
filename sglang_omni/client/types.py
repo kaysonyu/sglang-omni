@@ -198,6 +198,7 @@ class GenerateChunk:
     text: str = ""
     logprobs: list[float] | None = None
     output_token_logprobs: list[list[float | int]] | None = None
+    audio_codes: list[list[int]] | None = None
     omni_rollout: dict[str, object] | None = None
     finish_reason: str | None = None
     # note (Yucheng Hu): None preserves typed producers; empty marks a synthetic terminal reason.
@@ -230,6 +231,7 @@ class GenerateChunk:
             "text": self.text,
             "logprobs": self.logprobs,
             "output_token_logprobs": self.output_token_logprobs,
+            "audio_codes": self.audio_codes,
             "omni_rollout": self.omni_rollout,
             "finish_reason": self.finish_reason,
             "model_finish_reason": self.reported_finish_reason,
@@ -363,6 +365,7 @@ class CompletionResult:
     finish_reason: str = "stop"
     usage: UsageInfo | None = None
     output_token_logprobs: list[list[float | int]] | None = None
+    audio_codes: list[list[int]] | None = None
     omni_rollout: dict[str, object] | None = None
     weight_version: str | None = None
     spec_tokens_details: SpecTokensDetailsDict | None = None

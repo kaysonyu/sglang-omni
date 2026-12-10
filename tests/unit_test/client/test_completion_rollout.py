@@ -283,3 +283,21 @@ def test_extract_inputs_passes_pretokenized_multimodal_train_inputs() -> None:
         "input_ids": [1, 2, 3],
         "multimodal_train_inputs": bundle,
     }
+
+
+@pytest.mark.parametrize("codes", [[[1, 2], [3, 4]], []])
+def test_completion_surfaces_output_audio_codes(codes: list[list[int]]) -> None:
+    payload = {
+        "text": "",
+        "finish_reason": "stop",
+        "output_audio_codes": codes,
+    }
+    client = Client(SubmitStubCoordinator(payload))
+
+    out = asyncio.run(
+        client.completion(
+            GenerateRequest(prompt="hi", stream=False), request_id="r-codes"
+        )
+    )
+
+    assert out.audio_codes == codes

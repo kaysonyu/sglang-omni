@@ -1513,6 +1513,7 @@ ROLLOUT_ARTIFACT_FIELDS = (
     "return_omni_rollout",
     "return_routed_experts",
     "return_indexer_topk",
+    "return_audio_codes",
 )
 
 
@@ -1702,6 +1703,7 @@ def build_rollout_generate_request(req: RolloutGenerateRequest) -> GenerateReque
         "return_routed_experts": req.return_routed_experts,
         "return_indexer_topk": req.return_indexer_topk,
         "return_audio": req.return_audio,
+        "return_audio_codes": req.return_audio_codes,
     }
     metadata = dict(req.metadata) if req.metadata else {}
 
@@ -1781,6 +1783,13 @@ def build_generate_response(
         )
     else:
         pass
+    if req.return_audio_codes and result.audio_codes is None:
+        raise HTTPException(
+            status_code=501,
+            detail="backend did not return requested audio_codes",
+        )
+    else:
+        pass
     audio: GenerateAudio | None = None
     if req.return_audio and result.audio is not None:
         audio = GenerateAudio(
@@ -1800,6 +1809,7 @@ def build_generate_response(
         output_token_logprobs=(
             result.output_token_logprobs if req.return_logprob else None
         ),
+        audio_codes=result.audio_codes if req.return_audio_codes else None,
         omni_rollout=result.omni_rollout if req.return_omni_rollout else None,
     )
     return GenerateResponse(text=result.text, audio=audio, meta_info=meta_info)
